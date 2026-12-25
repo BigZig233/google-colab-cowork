@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Google Colab Cowork — Generic Colab training & Google Drive model library orchestrator.
+"""Google Colab Cowork — Agent-agnostic Colab compute & Google Drive model library / renewal CLI.
 
-Reads non-secret runtime settings exported by the Orca Google Colab Cowork plugin
-from the user's cache directory (never hardcoded paths, accounts, or credentials):
+Reads and manages non-secret runtime settings from the user's cache directory
+(or the path specified in COLAB_COWORK_CONFIG; never stores secrets inside the repo):
   - Windows: %LOCALAPPDATA%/google-colab-cowork/runtime-config.json
   - macOS:   ~/Library/Caches/google-colab-cowork/runtime-config.json
   - Linux:   $XDG_CACHE_HOME/google-colab-cowork/runtime-config.json (or ~/.cache/...)
@@ -10,17 +10,34 @@ from the user's cache directory (never hardcoded paths, accounts, or credentials
 Commands:
   cowork.py doctor [--json]
   cowork.py status [--json]
+  cowork.py config-show [--json]
+  cowork.py config-set --patch-json '{...}' [--json]
+  cowork.py account-set-membership --account ALIAS [--expires-at YYYY-MM-DD | --permanent]
+                                   [--plan NAME] [--auto-renew true|false] [--email EMAIL]
+                                   [--drive-folder-id ID] [--rclone-remote REMOTE] [--enabled true|false] [--json]
   cowork.py run-job <script> [--account ALIAS] [--gpu T4|L4|A100|G4|H100] [--tpu V5E1|V6E1]
                     [--high-mem] [--mount-drive] [--upload LOCAL[:REMOTE]]...
                     [--download REMOTE]... [--out-dir DIR] [--session NAME]
                     [--keep] [--dry-run] [--json]
   cowork.py stop --account ALIAS [--session NAME | --all] [--json]
-  cowork.py drive-list [--subfolder NAME] [--json]
-  cowork.py drive-init [--json]
-  cowork.py drive-upload <local_file> [--subfolder NAME] [--json]
+  cowork.py drive-auth <alias> [--no-gmail] [--no-browser] [--json]
+  cowork.py drive-quota [--account ALIAS] [--json]
+  cowork.py drive-list [--account ALIAS] [--folder-id ID] [--subfolder NAME] [--json]
+  cowork.py drive-init [--account ALIAS] [--folder-id ID] [--json]
+  cowork.py drive-upload <local_file> [--account ALIAS] [--folder-id ID] [--subfolder NAME] [--json]
   cowork.py drive-snippet
+  cowork.py drive-renewal-check [--warn-days 7] [--refresh-gmail] [--include-disabled] [--json]
+  cowork.py drive-migrate [--source ALIAS] [--target ALIAS] [--source-folder ID] [--target-folder ID]
+                          [--target-name NAME] [--mode move|copy] [--warn-days 7]
+                          [--dry-run | --execute] [--permanent-delete] [--no-skip-existing]
+                          [--allow-expiring-target] [--refresh-gmail] [--no-update-config]
+                          [--max-files N] [--json]
+  cowork.py local-list [--limit N] [--json]
 """
+from __future__ import annotations
+
 import argparse
+import datetime as dt
 import json
 import os
 import re
@@ -31,12 +48,25 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 
-ORCA_DRIVE_UPLOAD_MAX_BYTES = 550 * 1024  # Orca CLI `orca drive upload` caps at ~570 KB.
+import drive_api  # noqa: E402
+
+
 VALID_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VALID_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VALID_GPUS = {"T4", "L4", "G4", "A100", "H100"}
 VALID_TPUS = {"V5E1", "V6E1"}
+
+LOCAL_EXTENSIONS = {
+    "video": {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"},
+    "audio": {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac"},
+    "image": {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"},
+    "record": {".json", ".jsonl", ".csv", ".tsv", ".log", ".yaml", ".yml"},
+    "document": {".md", ".txt", ".pdf", ".html", ".htm"},
+}
 
 
 def user_cache_dir() -> Path:
@@ -57,8 +87,82 @@ def runtime_config_path() -> Path:
 
 
 def default_colabx_path() -> str:
-    candidate = Path(__file__).resolve().parent / "colabx.py"
+    candidate = TOOLS_DIR / "colabx.py"
     return str(candidate) if candidate.exists() else ""
+
+
+def _normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
+    data = dict(raw) if isinstance(raw, dict) else {}
+    data.pop("orcaCommand", None)
+    data.setdefault("pythonCommand", os.environ.get("COLAB_COWORK_PYTHON") or sys.executable or "python")
+    data.setdefault("colabxPath", default_colabx_path())
+    data.setdefault("gdrivePath", "")
+    data.setdefault("rclonePath", shutil.which("rclone") or "rclone")
+    data.setdefault("googleOAuthClientPath", os.environ.get("GOOGLE_OAUTH_CLIENT_PATH") or "")
+    data.setdefault("driveAccount", "")
+    data.setdefault("driveFolderId", "")
+    data.setdefault("driveFolderName", "模型库")
+    data.setdefault("driveSubfolders", ["diffusion_models", "text_encoders", "loras", "vae", "checkpoints"])
+    data.setdefault("renewalWarnDays", 7)
+
+    # Normalize accounts list & enabledAccounts consistently
+    raw_accounts = data.get("accounts") or []
+    normalized_accounts: List[Dict[str, Any]] = []
+    seen = set()
+    for item in raw_accounts:
+        if isinstance(item, str) and item.strip():
+            alias = item.strip()
+            if alias.lower() in seen:
+                continue
+            seen.add(alias.lower())
+            normalized_accounts.append({"alias": alias, "enabled": True})
+        elif isinstance(item, dict) and str(item.get("alias") or "").strip():
+            alias = str(item["alias"]).strip()
+            if alias.lower() in seen:
+                continue
+            seen.add(alias.lower())
+            entry = dict(item)
+            entry["alias"] = alias
+            entry.setdefault("enabled", True)
+            normalized_accounts.append(entry)
+
+    # Backfill enabledAccounts if provided without structured accounts
+    raw_enabled = [str(a).strip() for a in (data.get("enabledAccounts") or []) if str(a).strip()]
+    if not normalized_accounts and raw_enabled:
+        for alias in raw_enabled:
+            if alias.lower() not in seen:
+                seen.add(alias.lower())
+                normalized_accounts.append({"alias": alias, "enabled": True})
+
+    data["accounts"] = normalized_accounts
+    if normalized_accounts:
+        data["enabledAccounts"] = [a["alias"] for a in normalized_accounts if a.get("enabled", True)]
+    else:
+        data["enabledAccounts"] = raw_enabled
+
+    # Normalize localRoots & enabledLocalRoots
+    raw_roots = data.get("localRoots") or []
+    normalized_roots: List[Dict[str, Any]] = []
+    for r in raw_roots:
+        if isinstance(r, str) and r.strip():
+            normalized_roots.append({"path": r.strip(), "label": Path(r.strip()).name or r.strip(), "enabled": True})
+        elif isinstance(r, dict) and str(r.get("path") or "").strip():
+            p = str(r["path"]).strip()
+            entry = dict(r)
+            entry["path"] = p
+            entry.setdefault("label", Path(p).name or p)
+            entry.setdefault("enabled", True)
+            normalized_roots.append(entry)
+    raw_enabled_roots = [str(p).strip() for p in (data.get("enabledLocalRoots") or []) if str(p).strip()]
+    if not normalized_roots and raw_enabled_roots:
+        for p in raw_enabled_roots:
+            normalized_roots.append({"path": p, "label": Path(p).name or p, "enabled": True})
+    data["localRoots"] = normalized_roots
+    data["enabledLocalRoots"] = (
+        [r["path"] for r in normalized_roots if r.get("enabled", True)] if normalized_roots else raw_enabled_roots
+    )
+    data.setdefault("recentLimit", 24)
+    return data
 
 
 def load_runtime_config() -> Dict[str, Any]:
@@ -69,42 +173,22 @@ def load_runtime_config() -> Dict[str, Any]:
             data = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             data = {}
-    if not isinstance(data, dict):
-        data = {}
-    data.setdefault("pythonCommand", sys.executable or "python")
-    data.setdefault("colabxPath", default_colabx_path())
-    data.setdefault("orcaCommand", resolve_orca_command(str(data.get("orcaCommand") or "orca")))
-    data.setdefault("gdrivePath", "")
-    data.setdefault("driveFolderId", "")
-    data.setdefault("driveFolderName", "模型库")
-    data.setdefault("driveSubfolders", ["diffusion_models", "text_encoders", "loras", "vae", "checkpoints"])
-    data.setdefault("accounts", [])
-    data.setdefault("enabledAccounts", [])
-    data.setdefault("localRoots", [])
-    data.setdefault("enabledLocalRoots", [])
-    data.setdefault("recentLimit", 24)
-    return data
+    return _normalize_config(data)
 
 
-def resolve_orca_command(configured: str) -> str:
-    if "/" in configured or "\\" in configured:
-        return configured
-    if configured and configured.lower() != "orca":
-        return configured
-    local = os.environ.get("LOCALAPPDATA")
-    if sys.platform == "win32" and local:
-        exe = Path(local) / "Programs" / "orca" / "resources" / "bin" / "orca.exe"
-        if exe.exists():
-            return str(exe)
-    return shutil.which(configured or "orca") or (configured or "orca")
+def save_runtime_config(cfg: Dict[str, Any]) -> Path:
+    path = runtime_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = _normalize_config(cfg)
+    # Never persist raw OAuth client secrets into runtime-config.json if passed transiently
+    normalized.pop("googleClientSecret", None)
+    path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 def run_cmd(cmd: List[str], timeout: int = 60) -> Tuple[int, str, str]:
     env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUNBUFFERED"] = "1"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["NO_COLOR"] = "1"
+    env.setdefault("PYTHONUTF8", "1")
     try:
         proc = subprocess.run(
             cmd,
@@ -115,29 +199,37 @@ def run_cmd(cmd: List[str], timeout: int = 60) -> Tuple[int, str, str]:
             timeout=timeout,
             env=env,
         )
-        return proc.returncode, proc.stdout, proc.stderr
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
     except FileNotFoundError:
-        return 127, "", f"command not found: {cmd[0]}"
-    except subprocess.TimeoutExpired as exc:
-        return 124, str(exc.stdout or ""), f"command timed out after {timeout}s"
+        return 127, "", f"命令未找到: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"命令执行超时（{timeout}s）"
+
+
+def emit(data: Any, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def parse_usage(stdout: str) -> List[Dict[str, Any]]:
     accounts: List[Dict[str, Any]] = []
     current: Optional[Dict[str, Any]] = None
-    for raw in stdout.splitlines():
+    cleaned = re.sub(r"\x1b\[[0-9;]*m", "", stdout)
+    for raw in cleaned.splitlines():
         line = raw.strip()
-        m = re.match(r"^==\s*(\S+)\s*\(([^)]*)\)\s*==$", line)
-        if m:
-            email = m.group(2).strip()
-            unauth = email.lower() == "not logged in"
+        m_head = re.match(r"^==\s*(\S+)\s*\(([^)]*)\)\s*==$", line)
+        if m_head:
+            alias, email = m_head.group(1), m_head.group(2).strip()
+            not_logged = email.lower() == "not logged in"
             current = {
-                "alias": m.group(1),
-                "email": "" if unauth else email,
+                "alias": alias,
+                "email": "" if not_logged else email,
                 "balance": None,
                 "rate": None,
                 "active": None,
-                "unauthenticated": unauth,
+                "unauthenticated": not_logged,
             }
             accounts.append(current)
             continue
@@ -146,32 +238,57 @@ def parse_usage(stdout: str) -> List[Dict[str, Any]]:
         if line.lower() == "not logged in":
             current["unauthenticated"] = True
             continue
-        kv = re.match(r"^(Current balance|Usage rate|Active assignments):\s*([\d,.]+)", line)
-        if kv:
-            val = float(kv.group(2).replace(",", ""))
-            if kv.group(1) == "Current balance":
-                current["balance"] = val
-            elif kv.group(1) == "Usage rate":
-                current["rate"] = val
+        m_val = re.match(r"^(Current balance|Usage rate|Active assignments):\s*([\d,.]+)", line)
+        if m_val:
+            num = float(m_val.group(2).replace(",", ""))
+            label = m_val.group(1)
+            if label == "Current balance":
+                current["balance"] = num
+            elif label == "Usage rate":
+                current["rate"] = num
             else:
-                current["active"] = int(val)
+                current["active"] = int(num)
     return accounts
 
 
-def emit(payload: Any, as_json: bool) -> None:
-    if as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-    elif isinstance(payload, str):
-        print(payload)
-    else:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+def parse_sessions(stdout: str, account: str) -> List[Dict[str, Any]]:
+    if re.search(r"No active sessions(?: found)?(?: on server)?\.", stdout, re.IGNORECASE):
+        return []
+    sessions: List[Dict[str, Any]] = []
+    cleaned = re.sub(r"\x1b\[[0-9;]*m", "", stdout)
+    for raw in cleaned.splitlines():
+        parts = [p.strip() for p in raw.strip().split("|")]
+        if not parts:
+            continue
+        m_head = re.match(r"^\[([^\]]+)\]\s+(\S+)$", parts[0])
+        if not m_head or not any(p.startswith("Hardware:") for p in parts):
+            continue
+        fields = {}
+        for p in parts[1:]:
+            if ":" in p:
+                k, v = p.split(":", 1)
+                fields[k.strip()] = v.strip()
+        raw_status = fields.get("Status", "")
+        m_st = re.match(r"^(BUSY|IDLE|RUNNING|PENDING)\b", raw_status, re.IGNORECASE)
+        sessions.append(
+            {
+                "account": account,
+                "name": "未命名会话" if m_head.group(1) == "?" else m_head.group(1),
+                "endpoint": m_head.group(2),
+                "hardware": fields.get("Hardware", ""),
+                "shape": fields.get("Shape", ""),
+                "variant": fields.get("Variant", ""),
+                "status": m_st.group(1).upper() if m_st else ("UNKNOWN" if raw_status else ""),
+            }
+        )
+    return sessions
 
 
 def colabx_cmd(cfg: Dict[str, Any], *args: str) -> List[str]:
-    py = cfg.get("pythonCommand") or sys.executable or "python"
-    colabx = cfg.get("colabxPath") or default_colabx_path()
+    py = str(cfg.get("pythonCommand") or sys.executable or "python")
+    colabx = str(cfg.get("colabxPath") or default_colabx_path())
     if not colabx or not os.path.exists(colabx):
-        raise RuntimeError("colabx.py 未找到，请在 Orca 插件设置配置 colabxPath 或在面板添加账号启用内置脚本。")
+        raise RuntimeError("colabx.py 未找到，请通过 cowork_config_update 配置 colabxPath 或保留内置 tools/colabx.py。")
     return [py, "-B", colabx, *args]
 
 
@@ -179,7 +296,7 @@ def query_enabled_usage(cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Opti
     enabled = list(cfg.get("enabledAccounts") or [])
     configured_accounts = list(cfg.get("accounts") or [])
     if configured_accounts and not enabled:
-        return [], "所有已配置 Colab 账号当前均处于停用状态，请在侧边栏开启至少一个账号开关。"
+        return [], "所有已配置 Colab 账号当前均处于停用状态，请先通过 cowork_config_update 或 cowork_account_set_membership 启用至少一个账号。"
     args = ["usage", *enabled] if enabled else ["usage"]
     rc, out, err = run_cmd(colabx_cmd(cfg, *args), timeout=45)
     parsed = parse_usage(out)
@@ -195,7 +312,7 @@ def pick_account(cfg: Dict[str, Any], requested: Optional[str], allow_disabled: 
         if not VALID_ALIAS_RE.match(requested):
             raise RuntimeError(f"无效的账号别名: {requested}")
         if configured and not allow_disabled and requested.lower() not in enabled_set:
-            raise RuntimeError(f"账号 '{requested}' 当前已停用。请先在 Google Colab Cowork 侧边栏打开它的开关，或传入 --allow-disabled。")
+            raise RuntimeError(f"账号 '{requested}' 当前已停用。请先启用该账号，或传入 --allow-disabled。")
         rc, out, _ = run_cmd(colabx_cmd(cfg, "usage", requested), timeout=35)
         parsed = parse_usage(out)
         if not parsed and rc != 0:
@@ -207,8 +324,7 @@ def pick_account(cfg: Dict[str, Any], requested: Optional[str], allow_disabled: 
         raise RuntimeError(err)
     candidates = [a for a in accounts if not a.get("unauthenticated")]
     if not candidates:
-        raise RuntimeError("没有可用的已登录 Colab 账号。请先在侧边栏「添加新账号」并完成授权登录。")
-    # Prefer accounts with fewer active assignments and higher CU balance.
+        raise RuntimeError("没有可用的已登录 Colab 账号。请先运行 `python -B tools/colabx.py login <alias>` 完成授权登录。")
     candidates.sort(
         key=lambda a: (
             a.get("active") if a.get("active") is not None else 99,
@@ -217,9 +333,39 @@ def pick_account(cfg: Dict[str, Any], requested: Optional[str], allow_disabled: 
     )
     return str(candidates[0]["alias"]), accounts
 
+def _parse_bool_flag(raw: Any) -> Optional[bool]:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in ("true", "1", "yes", "y", "on"):
+        return True
+    if text in ("false", "0", "no", "n", "off"):
+        return False
+    raise RuntimeError(f"无效的布尔值: {raw}（期望 true / false）")
+
+
+def _resolve_drive_account(cfg: Dict[str, Any], requested: Optional[str] = None) -> str:
+    if requested and requested.strip():
+        return requested.strip()
+    configured = str(cfg.get("driveAccount") or "").strip()
+    if configured:
+        return configured
+    enabled = list(cfg.get("enabledAccounts") or [])
+    for alias in enabled:
+        if drive_api.has_account_token(alias, cfg):
+            return alias
+    if enabled:
+        return str(enabled[0])
+    accounts = list(cfg.get("accounts") or [])
+    if accounts:
+        return str(accounts[0]["alias"])
+    return "default"
+
 
 def cmd_doctor(cfg: Dict[str, Any], as_json: bool) -> int:
-    py = cfg.get("pythonCommand") or sys.executable or "python"
+    py = str(cfg.get("pythonCommand") or sys.executable or "python")
     rc_py, out_py, _ = run_cmd([py, "--version"], timeout=5)
     rc_kr, _, _ = run_cmd([py, "-B", "-c", "import keyring"], timeout=5)
     colab_bin = shutil.which("colab")
@@ -227,13 +373,24 @@ def cmd_doctor(cfg: Dict[str, Any], as_json: bool) -> int:
         guess = Path(os.environ.get("APPDATA", "")) / "Python" / "Python312" / "Scripts" / "colab.exe"
         if guess.exists():
             colab_bin = str(guess)
-    orca_cmd = resolve_orca_command(str(cfg.get("orcaCommand") or "orca"))
-    rc_orca, out_orca, _ = run_cmd([orca_cmd, "--version"], timeout=5)
-    gdrive_path = str(cfg.get("gdrivePath") or "")
+    gdrive_path = str(cfg.get("gdrivePath") or "").strip()
+    rclone_path = str(cfg.get("rclonePath") or "rclone").strip()
+    rclone_bin = rclone_path if (os.path.exists(rclone_path) and os.path.isfile(rclone_path)) else shutil.which(rclone_path)
     colabx_path = str(cfg.get("colabxPath") or default_colabx_path())
     enabled_accounts = list(cfg.get("enabledAccounts") or [])
     all_accounts = list(cfg.get("accounts") or [])
     enabled_roots = list(cfg.get("enabledLocalRoots") or [])
+
+    oauth_ready = False
+    try:
+        drive_api.load_oauth_client_config(cfg)
+        oauth_ready = True
+    except Exception:
+        oauth_ready = False
+
+    drive_authed = [a["alias"] for a in all_accounts if drive_api.has_account_token(a["alias"], cfg)]
+    rclone_configured = [a["alias"] for a in all_accounts if a.get("rcloneRemote")]
+    has_drive_backend = bool(drive_authed or rclone_configured or (gdrive_path and os.path.exists(gdrive_path)))
 
     report = {
         "runtimeConfigPath": str(runtime_config_path()),
@@ -241,29 +398,46 @@ def cmd_doctor(cfg: Dict[str, Any], as_json: bool) -> int:
         "checks": [
             {"id": "python", "ok": rc_py == 0, "detail": (out_py.strip() or py) if rc_py == 0 else "Python 不可用"},
             {"id": "colab-cli", "ok": bool(colab_bin), "detail": colab_bin or "未找到 colab CLI（执行 pip install google-colab-cli）"},
-            {"id": "keyring", "ok": rc_kr == 0, "detail": "keyring 已就绪" if rc_kr == 0 else "未安装 keyring（执行 pip install keyring）"},
+            {"id": "keyring", "ok": rc_kr == 0, "optional": True, "detail": "keyring 已就绪" if rc_kr == 0 else "未安装 keyring（Drive token 将回退本地加密权限文件；Colab 多账号需 pip install keyring）"},
             {"id": "colabx", "ok": bool(colabx_path and os.path.exists(colabx_path)), "detail": colabx_path or "未配置 colabx.py"},
             {
                 "id": "accounts",
                 "ok": len(enabled_accounts) > 0 or (len(all_accounts) == 0 and bool(colabx_path)),
                 "detail": f"已启用 {len(enabled_accounts)} / 共 {len(all_accounts)} 个账号" if all_accounts else "自动发现 colabx 已登录账号",
             },
-            {"id": "orca-cli", "ok": rc_orca == 0, "detail": f"Orca {out_orca.strip()}" if rc_orca == 0 else "未找到 orca CLI"},
+            {
+                "id": "drive-oauth-client",
+                "ok": oauth_ready,
+                "optional": True,
+                "detail": "已配置 Google OAuth2 客户端凭证" if oauth_ready else "未配置 googleOAuthClientPath（若使用原生 Drive API v3 / 会员续约功能请配置）",
+            },
+            {
+                "id": "drive-backend",
+                "ok": has_drive_backend,
+                "optional": True,
+                "detail": (
+                    f"OAuth 已授权: {drive_authed or '无'} | rclone: {rclone_configured or '无'} | gdrive: {gdrive_path or '无'}"
+                    if has_drive_backend
+                    else "尚未授权 Drive OAuth 账号或配置 rclone/gdrive（执行 drive-auth <alias>）"
+                ),
+            },
+            {
+                "id": "rclone",
+                "ok": bool(rclone_bin),
+                "optional": True,
+                "detail": str(rclone_bin) if rclone_bin else "可选未安装（可用于跨账号 Drive 迁移备选引擎）",
+            },
             {
                 "id": "drive-folder",
                 "ok": bool(cfg.get("driveFolderId")),
-                "detail": f"{cfg.get('driveFolderName')} ({cfg.get('driveFolderId')})" if cfg.get("driveFolderId") else "未配置 Drive 文件夹 ID",
-            },
-            {
-                "id": "gdrive",
-                "ok": bool(gdrive_path and os.path.exists(gdrive_path)),
                 "optional": True,
-                "detail": gdrive_path if (gdrive_path and os.path.exists(gdrive_path)) else "可选未配置（大文件上传推荐配置 gdrive）",
+                "detail": f"{cfg.get('driveFolderName')} ({cfg.get('driveFolderId')})" if cfg.get("driveFolderId") else "未配置默认 Drive 文件夹 ID（可省略并按账号根目录操作）",
             },
             {
                 "id": "local-roots",
                 "ok": len(enabled_roots) > 0,
-                "detail": f"已启用 {len(enabled_roots)} 个本地产出目录" if enabled_roots else "未配置本地产出目录",
+                "optional": True,
+                "detail": f"已启用 {len(enabled_roots)} 个本地产出目录" if enabled_roots else "未配置本地产出目录（默认下载到当前工作目录）",
             },
         ],
     }
@@ -285,6 +459,7 @@ def cmd_status(cfg: Dict[str, Any], as_json: bool) -> int:
         "enabledAccounts": cfg.get("enabledAccounts") or [],
         "liveAccounts": accounts,
         "colabError": err,
+        "driveAccount": cfg.get("driveAccount") or None,
         "driveFolderName": cfg.get("driveFolderName"),
         "driveFolderId": cfg.get("driveFolderId"),
         "driveSubfolders": cfg.get("driveSubfolders"),
@@ -303,10 +478,81 @@ def cmd_status(cfg: Dict[str, Any], as_json: bool) -> int:
             act = "未知" if a["active"] is None else f"{a['active']} 实例"
             print(f"  - {a['alias']} ({a['email'] or '未登录'}): {bal} | {rate} | {act}")
         print("=== Drive 模型库 ===")
-        print(f"  名称: {payload['driveFolderName']} | ID: {payload['driveFolderId'] or '未配置'}")
+        print(f"  主账号: {payload['driveAccount'] or '自动'} | 名称: {payload['driveFolderName']} | ID: {payload['driveFolderId'] or '未配置'}")
         print("=== 本地产出目录 ===")
         for r in payload["enabledLocalRoots"]:
             print(f"  - {r}")
+    return 0
+
+
+def cmd_config_show(cfg: Dict[str, Any], as_json: bool) -> int:
+    payload = {
+        "ok": True,
+        "configPath": str(runtime_config_path()),
+        "exists": runtime_config_path().is_file(),
+        "config": cfg,
+    }
+    emit(payload, as_json)
+    return 0
+
+
+def cmd_config_set(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    patch = json.loads(args.patch_json)
+    if not isinstance(patch, dict):
+        raise RuntimeError("patch-json 必须是 JSON 对象。")
+    merged = dict(cfg)
+    for k, v in patch.items():
+        if k in ("googleClientSecret", "orcaCommand"):
+            continue
+        merged[k] = v
+    saved_path = save_runtime_config(merged)
+    reloaded = load_runtime_config()
+    emit({"ok": True, "configPath": str(saved_path), "config": reloaded}, args.json)
+    return 0
+
+
+def cmd_account_set_membership(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    alias = str(args.account or "").strip()
+    if not VALID_ALIAS_RE.match(alias):
+        raise RuntimeError(f"无效的账号别名: {alias}")
+
+    expires_at = None
+    if args.expires_at:
+        parsed = drive_api.parse_date_string(args.expires_at)
+        if not parsed:
+            raise RuntimeError(f"无法解析过期日期: {args.expires_at}（推荐 YYYY-MM-DD 格式）")
+        expires_at = parsed.isoformat()
+
+    accounts = list(cfg.get("accounts") or [])
+    target = next((a for a in accounts if str(a.get("alias", "")).lower() == alias.lower()), None)
+    if target is None:
+        target = {"alias": alias, "enabled": True}
+        accounts.append(target)
+
+    if expires_at is not None:
+        target["membershipExpiresAt"] = expires_at
+        target["membershipPermanent"] = False
+        target["membershipManualOverride"] = True
+    if args.permanent:
+        target["membershipPermanent"] = True
+        target["membershipManualOverride"] = True
+        target.pop("membershipExpiresAt", None)
+    if args.plan is not None:
+        target["membershipPlan"] = args.plan
+    if args.auto_renew is not None:
+        target["membershipAutoRenew"] = _parse_bool_flag(args.auto_renew)
+    if args.email is not None:
+        target["email"] = args.email.strip()
+    if args.drive_folder_id is not None:
+        target["driveFolderId"] = args.drive_folder_id.strip()
+    if args.rclone_remote is not None:
+        target["rcloneRemote"] = args.rclone_remote.strip()
+    if args.enabled is not None:
+        target["enabled"] = bool(_parse_bool_flag(args.enabled))
+
+    cfg["accounts"] = accounts
+    saved_path = save_runtime_config(cfg)
+    emit({"ok": True, "configPath": str(saved_path), "account": target}, args.json)
     return 0
 
 
@@ -318,130 +564,112 @@ def cmd_run_job(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
         raise RuntimeError(f"不支持的 GPU 型号: {args.gpu}（可选: {', '.join(sorted(VALID_GPUS))}）")
     if args.tpu and args.tpu.upper() not in VALID_TPUS:
         raise RuntimeError(f"不支持的 TPU 型号: {args.tpu}（可选: {', '.join(sorted(VALID_TPUS))}）")
-
-    session_name = args.session or f"cowork-{int(time.time())}"
-    if not VALID_SESSION_RE.match(session_name):
-        raise RuntimeError(f"无效的会话名: {session_name}")
-
-    out_dir: Optional[Path] = None
-    if args.out_dir:
-        out_dir = Path(args.out_dir).resolve()
-    elif cfg.get("enabledLocalRoots"):
-        out_dir = Path(cfg["enabledLocalRoots"][0]).resolve()
-
-    uploads: List[Tuple[Path, str]] = []
-    for spec in args.upload or []:
-        # Windows drive letters contain ':', so split only if a remote unix path follows ':'
-        if ":/" in spec:
-            local_part, remote_part = spec.rsplit(":/", 1)
-            remote_path = "/" + remote_part
-        else:
-            local_part = spec
-            remote_path = f"/content/{Path(spec).name}"
-        local_file = Path(local_part).resolve()
-        if not local_file.is_file():
-            raise RuntimeError(f"待上传文件不存在: {local_file}")
-        uploads.append((local_file, remote_path))
-
-    downloads: List[str] = list(args.download or [])
-    if downloads and not out_dir:
-        raise RuntimeError("指定了 --download 但未配置本地产出目录（请传 --out-dir 或在插件面板添加本地目录）。")
-
-    drive_model_dir = f"/content/drive/MyDrive/{cfg.get('driveFolderName') or '模型库'}"
-    needs_session_lifecycle = bool(args.mount_drive or uploads or downloads or args.keep)
-
-    if args.dry_run:
-        alias = args.account or (cfg.get("enabledAccounts") or ["<auto-enabled>"])[0]
-        plan: List[List[str]] = []
-        hw_flags: List[str] = []
-        if args.gpu:
-            hw_flags += ["--gpu", args.gpu.upper()]
-        if args.tpu:
-            hw_flags += ["--tpu", args.tpu.upper()]
-        if args.high_mem:
-            hw_flags.append("--high-mem")
-        if needs_session_lifecycle:
-            plan.append(["colabx", "run", alias, "new", "-s", session_name, *hw_flags])
-            if args.mount_drive:
-                plan.append(["colabx", "run", alias, "drivemount", "-s", session_name, "/content/drive"])
-            for local_file, remote_path in uploads:
-                plan.append(["colabx", "run", alias, "upload", "-s", session_name, str(local_file), remote_path])
-            plan.append(["colabx", "run", alias, "upload", "-s", session_name, str(script), f"/content/{script.name}"])
-            plan.append(["colabx", "run", alias, "exec", "-s", session_name, "-f", f"/content/{script.name}"])
-            for remote in downloads:
-                plan.append(["colabx", "run", alias, "download", "-s", session_name, remote, str(out_dir / Path(remote).name)])
-            if not args.keep:
-                plan.append(["colabx", "run", alias, "stop", "-s", session_name])
-        else:
-            plan.append(["colabx", "run", alias, "run", *hw_flags, str(script)])
-        plan.append(["colabx", "usage", alias])
-        emit(
-            {
-                "dryRun": True,
-                "account": alias,
-                "session": session_name,
-                "autoStop": not args.keep,
-                "driveModelDir": drive_model_dir if args.mount_drive else None,
-                "outputDir": str(out_dir) if out_dir else None,
-                "steps": plan,
-            },
-            args.json,
-        )
-        return 0
+    if args.gpu and args.tpu:
+        raise RuntimeError("不能同时指定 --gpu 和 --tpu。")
 
     alias, before_accounts = pick_account(cfg, args.account, args.allow_disabled)
     before_entry = next((a for a in before_accounts if a["alias"].lower() == alias.lower()), None)
     balance_before = before_entry["balance"] if before_entry else None
 
-    hw_flags = []
-    if args.gpu:
-        hw_flags += ["--gpu", args.gpu.upper()]
-    if args.tpu:
-        hw_flags += ["--tpu", args.tpu.upper()]
-    if args.high_mem:
-        hw_flags.append("--high-mem")
+    session_name = args.session or f"cowork-{int(time.time())}"
+    if not VALID_SESSION_RE.match(session_name):
+        raise RuntimeError(f"无效的会话名: {session_name}")
+
+    enabled_roots = list(cfg.get("enabledLocalRoots") or [])
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path(enabled_roots[0]).resolve() if enabled_roots else Path.cwd())
+    drive_folder_name = str(cfg.get("driveFolderName") or "模型库")
+    drive_model_dir = f"/content/drive/MyDrive/{drive_folder_name}"
+
+    uploads: List[Tuple[Path, str]] = []
+    for item in args.upload or []:
+        if ":" in item and not Path(item).exists():
+            local_part, remote_part = item.rsplit(":", 1)
+            lp = Path(local_part).resolve()
+            rp = remote_part
+        else:
+            lp = Path(item).resolve()
+            rp = f"/content/{lp.name}"
+        if not lp.exists():
+            raise RuntimeError(f"待上传本地文件不存在: {lp}")
+        uploads.append((lp, rp))
+
+    downloads = list(args.download or [])
+    needs_session_lifecycle = bool(args.mount_drive or uploads or downloads or args.keep)
+
+    plan = {
+        "account": alias,
+        "balanceBefore": balance_before,
+        "session": session_name,
+        "script": str(script),
+        "gpu": args.gpu.upper() if args.gpu else None,
+        "tpu": args.tpu.upper() if args.tpu else None,
+        "highMem": bool(args.high_mem),
+        "mountDrive": bool(args.mount_drive),
+        "driveModelDir": drive_model_dir if args.mount_drive else None,
+        "uploads": [{"local": str(lp), "remote": rp} for lp, rp in uploads],
+        "downloads": downloads,
+        "outDir": str(out_dir),
+        "autoStop": not bool(args.keep),
+        "ephemeralDiskWarning": "Colab 本地磁盘(/content)会在关机后清空；请务必将模型写入 COLAB_DRIVE_MODEL_DIR，并用 --download 将最终成果拉回本地。",
+    }
+    if args.dry_run:
+        emit({"dryRun": True, **plan}, args.json)
+        return 0
 
     logs: List[Dict[str, Any]] = []
     downloaded_files: List[str] = []
     job_error: Optional[str] = None
     stopped = False
 
-    def exec_step(label: str, subargs: List[str], timeout: int = 3600) -> Tuple[int, str, str]:
-        rc, out, err = run_cmd(colabx_cmd(cfg, *subargs), timeout=timeout)
-        logs.append({"step": label, "rc": rc, "stdout": out[-4000:], "stderr": err[-2000:]})
+    def exec_step(step_name: str, step_args: List[str], timeout: int = 1800) -> Tuple[int, str, str]:
+        rc, out, err = run_cmd(colabx_cmd(cfg, *step_args), timeout=timeout)
+        logs.append({"step": step_name, "rc": rc, "stdout": out.strip()[-4000:], "stderr": err.strip()[-2000:]})
         return rc, out, err
 
     try:
         if not needs_session_lifecycle:
-            run_args = ["run", alias, "run", *hw_flags, "--timeout", "0", str(script)]
+            run_args = ["run", alias, "run", str(script)]
+            if args.gpu:
+                run_args += ["--gpu", args.gpu.upper()]
+            if args.tpu:
+                run_args += ["--tpu", args.tpu.upper()]
+            if args.high_mem:
+                run_args.append("--high-mem")
             rc, out, err = exec_step("run", run_args, timeout=7200)
             stopped = True
             if rc != 0:
-                job_error = (err or out or f"colab run 失败 (rc={rc})").strip()
+                raise RuntimeError(f"Colab 脚本执行失败 (rc={rc}): {(err or out).strip()[-800:]}")
         else:
-            rc, out, err = exec_step("new", ["run", alias, "new", "-s", session_name, *hw_flags], timeout=180)
-            if rc != 0:
-                raise RuntimeError(f"创建 Colab 运行时失败: {(err or out).strip()}")
+            start_args = ["run", alias, "start", "-s", session_name]
+            if args.gpu:
+                start_args += ["--gpu", args.gpu.upper()]
+            if args.tpu:
+                start_args += ["--tpu", args.tpu.upper()]
+            if args.high_mem:
+                start_args.append("--high-mem")
             if args.mount_drive:
-                rc, out, err = exec_step("drivemount", ["run", alias, "drivemount", "-s", session_name, "/content/drive"], timeout=120)
+                start_args.append("--mount-drive")
+            rc, out, err = exec_step("start", start_args, timeout=300)
+            if rc != 0:
+                raise RuntimeError(f"启动 Colab 实例失败: {(err or out).strip()[-600:]}")
+
+            for lp, rp in uploads:
+                rc, out, err = exec_step("upload", ["run", alias, "upload", "-s", session_name, str(lp), rp], timeout=600)
                 if rc != 0:
-                    raise RuntimeError(f"挂载 Google Drive 失败: {(err or out).strip()}")
-            for local_file, remote_path in uploads:
-                rc, out, err = exec_step("upload", ["run", alias, "upload", "-s", session_name, str(local_file), remote_path], timeout=600)
-                if rc != 0:
-                    raise RuntimeError(f"上传文件失败 ({local_file.name}): {(err or out).strip()}")
+                    raise RuntimeError(f"上传文件失败 ({lp.name}): {(err or out).strip()}")
+
             remote_script = f"/content/{script.name}"
             rc, out, err = exec_step("upload-script", ["run", alias, "upload", "-s", session_name, str(script), remote_script], timeout=120)
             if rc != 0:
                 raise RuntimeError(f"上传训练脚本失败: {(err or out).strip()}")
-            bootstrap = (
-                f"import os, runpy; os.environ['COLAB_DRIVE_MODEL_DIR']={drive_model_dir!r}; "
-                f"runpy.run_path({remote_script!r}, run_name='__main__')"
-            )
-            rc, out, err = exec_step("exec", ["run", alias, "exec", "-s", session_name, bootstrap], timeout=7200)
+
+            env_prefix = f"COLAB_DRIVE_MODEL_DIR='{drive_model_dir}' " if args.mount_drive else ""
+            exec_cmd = f"{env_prefix}python3 '{remote_script}'"
+            rc, out, err = exec_step("exec", ["run", alias, "exec", "-s", session_name, exec_cmd], timeout=7200)
             if rc != 0:
-                raise RuntimeError(f"脚本执行失败: {(err or out).strip()}")
-            if downloads and out_dir:
+                raise RuntimeError(f"远端脚本执行失败 (rc={rc}): {(err or out).strip()[-800:]}")
+
+            if downloads:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 for remote in downloads:
                     local_target = out_dir / Path(remote).name
@@ -500,55 +728,140 @@ def cmd_stop(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
     emit(payload, args.json)
     return 0 if rc == 0 else 1
 
+def _get_account_entry(cfg: Dict[str, Any], alias: str) -> Optional[Dict[str, Any]]:
+    for a in cfg.get("accounts") or []:
+        if str(a.get("alias", "")).lower() == alias.lower():
+            return a
+    return None
 
-def orca_drive_list(cfg: Dict[str, Any], folder_id: str) -> Dict[str, Any]:
-    orca_cmd = resolve_orca_command(str(cfg.get("orcaCommand") or "orca"))
-    rc, out, err = run_cmd([orca_cmd, "drive", "list", folder_id, "--limit", "50", "--json"], timeout=20)
-    if rc != 0:
-        raise RuntimeError((err or out or "orca drive list 失败").strip())
-    data = json.loads(out.lstrip("\ufeff").strip())
-    if data.get("ok") is False:
-        raise RuntimeError(str((data.get("error") or {}).get("message") or "Drive 查询失败"))
-    return data.get("result") or data.get("data") or data
+
+def _resolve_root_folder_id(cfg: Dict[str, Any], alias: str, explicit_folder_id: Optional[str]) -> str:
+    if explicit_folder_id and explicit_folder_id.strip():
+        return explicit_folder_id.strip()
+    acc = _get_account_entry(cfg, alias)
+    if acc and str(acc.get("driveFolderId") or "").strip():
+        return str(acc["driveFolderId"]).strip()
+    global_id = str(cfg.get("driveFolderId") or "").strip()
+    return global_id or "root"
+
+
+def cmd_drive_auth(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    alias = str(args.account or "").strip()
+    if not VALID_ALIAS_RE.match(alias):
+        raise RuntimeError(f"无效的账号别名: {alias}")
+    res = drive_api.oauth_login(
+        alias=alias,
+        cfg=cfg,
+        include_gmail=not bool(args.no_gmail),
+        open_browser=not bool(args.no_browser),
+    )
+    # Persist discovered email into account config automatically
+    accounts = list(cfg.get("accounts") or [])
+    acc = next((a for a in accounts if str(a.get("alias", "")).lower() == alias.lower()), None)
+    if acc is None:
+        acc = {"alias": alias, "enabled": True}
+        accounts.append(acc)
+    if res.get("email"):
+        acc["email"] = res["email"]
+    cfg["accounts"] = accounts
+    if not cfg.get("driveAccount"):
+        cfg["driveAccount"] = alias
+    save_runtime_config(cfg)
+    emit(res, args.json)
+    return 0
+
+
+def cmd_drive_quota(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    accounts = list(cfg.get("accounts") or [])
+    if args.account:
+        targets = [args.account.strip()]
+    elif accounts:
+        targets = [a["alias"] for a in accounts if a.get("enabled", True)]
+    else:
+        targets = [_resolve_drive_account(cfg)]
+
+    rclone_path = str(cfg.get("rclonePath") or "rclone")
+    gdrive_path = str(cfg.get("gdrivePath") or "").strip()
+    results: List[Dict[str, Any]] = []
+
+    for alias in targets:
+        acc = _get_account_entry(cfg, alias) or {"alias": alias}
+        try:
+            if drive_api.has_account_token(alias, cfg):
+                client = drive_api.DriveClient(alias=alias, cfg=cfg)
+                results.append({"alias": alias, "ok": True, "quota": client.about()})
+            elif acc.get("rcloneRemote"):
+                q = drive_api.rclone_about(str(acc["rcloneRemote"]), rclone_path=rclone_path)
+                q["alias"] = alias
+                results.append({"alias": alias, "ok": True, "quota": q})
+            elif gdrive_path and os.path.exists(gdrive_path):
+                rc, out, err = run_cmd([gdrive_path, "readonly", "quota", "--json"], timeout=15)
+                if rc != 0:
+                    raise RuntimeError((err or out or "gdrive quota 失败").strip())
+                q = drive_api.parse_gdrive_quota_output(out)
+                q["alias"] = alias
+                results.append({"alias": alias, "ok": True, "quota": q})
+            else:
+                results.append(
+                    {
+                        "alias": alias,
+                        "ok": False,
+                        "error": f"账号 '{alias}' 尚未授权 Drive OAuth，也未配置 rcloneRemote / gdrivePath。",
+                    }
+                )
+        except Exception as exc:
+            results.append({"alias": alias, "ok": False, "error": str(exc)})
+
+    emit({"ok": any(r["ok"] for r in results), "accounts": results}, args.json)
+    return 0 if any(r["ok"] for r in results) else 1
 
 
 def cmd_drive_list(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
-    root_id = str(cfg.get("driveFolderId") or "").strip()
-    if not root_id:
-        raise RuntimeError("尚未配置 Google Drive 文件夹 ID（driveFolderId）。请先在 Orca 插件设置中填写。")
-    root_listing = orca_drive_list(cfg, root_id)
-    files = root_listing.get("files") or root_listing.get("entries") or []
-    target_listing = root_listing
-    target_name = cfg.get("driveFolderName") or "模型库"
+    alias = _resolve_drive_account(cfg, args.account)
+    root_id = _resolve_root_folder_id(cfg, alias, args.folder_id)
+    client = drive_api.DriveClient(alias=alias, cfg=cfg)
+    entries = client.list_files(root_id)
+    target_id = root_id
+    target_name = str(cfg.get("driveFolderName") or "MyDrive") if root_id != "root" else "MyDrive"
+
     if args.subfolder:
         sub = next(
             (
-                f for f in files
-                if f.get("mimeType") == "application/vnd.google-apps.folder"
+                f for f in entries
+                if f.get("mimeType") == drive_api.FOLDER_MIME
                 and str(f.get("name", "")).lower() == args.subfolder.lower()
             ),
             None,
         )
         if not sub:
-            raise RuntimeError(f"在模型库中未找到子文件夹 '{args.subfolder}'，可先执行 drive-init 初始化目录。")
-        target_listing = orca_drive_list(cfg, str(sub["id"]))
+            raise RuntimeError(f"在账号 '{alias}' 的目标目录中未找到子文件夹 '{args.subfolder}'，可先执行 drive-init 初始化目录。")
+        target_id = str(sub["id"])
+        entries = client.list_files(target_id)
         target_name = f"{target_name}/{sub['name']}"
-    emit({"folder": target_name, "folderId": root_id, "listing": target_listing}, args.json)
+
+    listed_bytes = sum(int(f.get("size") or 0) for f in entries if f.get("mimeType") != drive_api.FOLDER_MIME)
+    emit(
+        {
+            "ok": True,
+            "account": alias,
+            "folder": target_name,
+            "folderId": target_id,
+            "fileCount": len(entries),
+            "listedBytes": listed_bytes,
+            "files": entries,
+        },
+        args.json,
+    )
     return 0
 
 
-def cmd_drive_init(cfg: Dict[str, Any], as_json: bool) -> int:
-    root_id = str(cfg.get("driveFolderId") or "").strip()
-    if not root_id:
-        raise RuntimeError("尚未配置 Google Drive 文件夹 ID（driveFolderId）。")
-    orca_cmd = resolve_orca_command(str(cfg.get("orcaCommand") or "orca"))
-    root_listing = orca_drive_list(cfg, root_id)
-    files = root_listing.get("files") or root_listing.get("entries") or []
-    existing_map = {
-        str(f.get("name", "")).lower(): str(f.get("id", ""))
-        for f in files
-        if f.get("mimeType") == "application/vnd.google-apps.folder"
-    }
+def cmd_drive_init(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    alias = _resolve_drive_account(cfg, args.account)
+    root_id = _resolve_root_folder_id(cfg, alias, args.folder_id)
+    client = drive_api.DriveClient(alias=alias, cfg=cfg)
+    entries = client.list_files(root_id, extra_query=f"mimeType = '{drive_api.FOLDER_MIME}'")
+    existing_map = {str(f.get("name", "")).lower(): str(f.get("id", "")) for f in entries}
+
     created: List[str] = []
     existing: List[str] = []
     failed: List[Dict[str, str]] = []
@@ -556,110 +869,282 @@ def cmd_drive_init(cfg: Dict[str, Any], as_json: bool) -> int:
         if name.lower() in existing_map:
             existing.append(name)
             continue
-        rc, out, err = run_cmd([orca_cmd, "drive", "mkdir", name, "--in", root_id, "--json"], timeout=20)
-        if rc == 0:
+        try:
+            client.mkdir(name, root_id)
             created.append(name)
-        else:
-            failed.append({"name": name, "error": (err or out or "创建失败").strip()})
-    emit({"folderId": root_id, "created": created, "existing": existing, "failed": failed}, as_json)
+        except Exception as exc:
+            failed.append({"name": name, "error": str(exc)})
+
+    emit(
+        {"ok": not failed, "account": alias, "folderId": root_id, "created": created, "existing": existing, "failed": failed},
+        args.json,
+    )
     return 0 if not failed else 1
 
 
 def cmd_drive_upload(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
-    root_id = str(cfg.get("driveFolderId") or "").strip()
-    if not root_id:
-        raise RuntimeError("尚未配置 Google Drive 文件夹 ID（driveFolderId）。")
+    alias = _resolve_drive_account(cfg, args.account)
+    root_id = _resolve_root_folder_id(cfg, alias, args.folder_id)
     local_file = Path(args.file).resolve()
     if not local_file.is_file():
         raise RuntimeError(f"待上传文件不存在: {local_file}")
     size_bytes = local_file.stat().st_size
-    target_folder_id = root_id
 
-    if args.subfolder:
-        root_listing = orca_drive_list(cfg, root_id)
-        files = root_listing.get("files") or root_listing.get("entries") or []
-        sub = next(
-            (
-                f for f in files
-                if f.get("mimeType") == "application/vnd.google-apps.folder"
-                and str(f.get("name", "")).lower() == args.subfolder.lower()
-            ),
-            None,
+    # Prefer native Google Drive API v3 resumable upload when OAuth token is present
+    if drive_api.has_account_token(alias, cfg):
+        client = drive_api.DriveClient(alias=alias, cfg=cfg)
+        target_folder_id = root_id
+        if args.subfolder:
+            folder = client.find_or_create_folder(args.subfolder, root_id)
+            target_folder_id = str(folder["id"])
+        uploaded = client.upload_file(local_file, target_folder_id)
+        emit(
+            {
+                "ok": True,
+                "method": "drive-api-v3-resumable",
+                "account": alias,
+                "file": str(local_file),
+                "sizeBytes": size_bytes,
+                "targetFolderId": target_folder_id,
+                "subfolder": args.subfolder or "",
+                "uploaded": uploaded,
+            },
+            args.json,
         )
-        if sub:
-            target_folder_id = str(sub["id"])
-        else:
-            orca_cmd = resolve_orca_command(str(cfg.get("orcaCommand") or "orca"))
-            rc, out, err = run_cmd([orca_cmd, "drive", "mkdir", args.subfolder, "--in", root_id, "--json"], timeout=20)
-            if rc != 0:
-                raise RuntimeError(f"创建子目录 '{args.subfolder}' 失败: {(err or out).strip()}")
-            created_data = json.loads(out.lstrip("\ufeff").strip())
-            res = created_data.get("result") or created_data
-            target_folder_id = str(res.get("id") or res.get("folderId") or root_id)
+        return 0
 
+    # Fallback 1: gdrive CLI
     gdrive_path = str(cfg.get("gdrivePath") or "").strip()
     if gdrive_path and os.path.exists(gdrive_path):
-        rc, out, err = run_cmd([gdrive_path, "files", "upload", "--parent", target_folder_id, str(local_file)], timeout=3600)
+        target_folder_id = root_id
+        cmd = [gdrive_path, "files", "upload"]
+        if target_folder_id and target_folder_id != "root":
+            cmd += ["--parent", target_folder_id]
+        cmd.append(str(local_file))
+        rc, out, err = run_cmd(cmd, timeout=3600)
         if rc != 0:
             raise RuntimeError(f"gdrive 上传失败: {(err or out).strip()}")
         emit(
             {
                 "ok": True,
                 "method": "gdrive",
+                "account": alias,
                 "file": str(local_file),
-                "bytes": size_bytes,
+                "sizeBytes": size_bytes,
                 "targetFolderId": target_folder_id,
+                "subfolder": args.subfolder or "",
                 "output": out.strip(),
             },
             args.json,
         )
         return 0
 
-    if size_bytes <= ORCA_DRIVE_UPLOAD_MAX_BYTES:
-        orca_cmd = resolve_orca_command(str(cfg.get("orcaCommand") or "orca"))
-        rc, out, err = run_cmd([orca_cmd, "drive", "upload", str(local_file), "--folder", target_folder_id, "--json"], timeout=120)
+    # Fallback 2: rclone
+    acc = _get_account_entry(cfg, alias) or {}
+    if acc.get("rcloneRemote"):
+        rclone = str(cfg.get("rclonePath") or "rclone")
+        remote = str(acc["rcloneRemote"]).rstrip(":")
+        sub = f"{cfg.get('driveFolderName') or ''}/{args.subfolder or ''}".strip("/")
+        dest = f"{remote}:{sub}"
+        rc, out, err = run_cmd([rclone, "copy", str(local_file), dest, "-v"], timeout=3600)
         if rc != 0:
-            raise RuntimeError(f"orca drive upload 失败: {(err or out).strip()}")
+            raise RuntimeError(f"rclone 上传失败: {(err or out).strip()}")
         emit(
             {
                 "ok": True,
-                "method": "orca-drive",
+                "method": "rclone",
+                "account": alias,
                 "file": str(local_file),
-                "bytes": size_bytes,
-                "targetFolderId": target_folder_id,
-                "output": out.strip(),
+                "sizeBytes": size_bytes,
+                "destination": dest,
+                "output": (out or err).strip()[-2000:],
             },
             args.json,
         )
         return 0
 
     raise RuntimeError(
-        f"文件大小为 {size_bytes / (1024 * 1024):.1f} MB，超过 orca drive upload 的 550 KB 上限，"
-        "且插件未配置 gdrivePath。请在 Orca 插件设置配置 gdrive 可执行文件路径并完成 `gdrive account add`，"
-        "或在 Colab 运行时中使用 `--mount-drive` 直接写入 /content/drive/MyDrive/模型库。"
+        f"账号 '{alias}' 尚未授权 Google Drive OAuth，也未配置 gdrivePath / rcloneRemote。"
+        f"请先运行 `python -B tools/cowork.py drive-auth {alias}` 完成授权。"
     )
 
 
 def cmd_drive_snippet(cfg: Dict[str, Any]) -> int:
-    folder_name = cfg.get("driveFolderName") or "模型库"
-    subfolders = cfg.get("driveSubfolders") or ["loras", "checkpoints"]
-    print(
-        f"""# 在 Colab 训练/推理脚本中直接读取已挂载的 Google Drive 模型库
-import os
+    name = str(cfg.get("driveFolderName") or "模型库")
+    snippet = f'''import os
 from pathlib import Path
 
-MODEL_ROOT = Path(os.environ.get("COLAB_DRIVE_MODEL_DIR", "/content/drive/MyDrive/{folder_name}"))
-print("Model root:", MODEL_ROOT, "exists:", MODEL_ROOT.exists())
-for sub in {subfolders!r}:
-    p = MODEL_ROOT / sub
-    print(f"  {{sub}}: {{len(list(p.glob('*'))) if p.exists() else 0}} items")
-"""
+# 在 Colab 中通过 --mount-drive 挂载 Google Drive 后，优先读取 COLAB_DRIVE_MODEL_DIR
+MODEL_DIR = Path(os.environ.get("COLAB_DRIVE_MODEL_DIR", "/content/drive/MyDrive/{name}"))
+LORA_DIR = MODEL_DIR / "loras"
+CHECKPOINT_DIR = MODEL_DIR / "checkpoints"
+LORA_DIR.mkdir(parents=True, exist_ok=True)
+CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+print("Using Google Drive model library:", MODEL_DIR)
+'''
+    print(snippet)
+    return 0
+
+
+def cmd_drive_renewal_check(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    warn_days = int(args.warn_days if args.warn_days is not None else cfg.get("renewalWarnDays", 7))
+    report = drive_api.check_drive_renewal(
+        cfg=cfg,
+        warn_days=warn_days,
+        refresh_gmail=bool(args.refresh_gmail),
+        include_disabled=bool(args.include_disabled),
+    )
+    # Cache Gmail-discovered expiry dates back into runtime-config if not manually overridden
+    changed = False
+    by_alias = {str(a.get("alias", "")).lower(): a for a in (cfg.get("accounts") or [])}
+    for item in report["accounts"]:
+        acc = by_alias.get(item["alias"].lower())
+        if not acc:
+            continue
+        m = item["membership"]
+        if m.get("source") == "gmail" and m.get("expiresAt") and not acc.get("membershipManualOverride"):
+            if acc.get("membershipExpiresAt") != m["expiresAt"]:
+                acc["membershipExpiresAt"] = m["expiresAt"]
+                if m.get("plan"):
+                    acc["membershipPlan"] = m["plan"]
+                if m.get("autoRenew") is not None:
+                    acc["membershipAutoRenew"] = m["autoRenew"]
+                changed = True
+        if item.get("email") and not acc.get("email"):
+            acc["email"] = item["email"]
+            changed = True
+    if changed:
+        save_runtime_config(cfg)
+
+    emit(report, args.json)
+    return 0
+
+
+def cmd_drive_migrate(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    warn_days = int(args.warn_days if args.warn_days is not None else cfg.get("renewalWarnDays", 7))
+    dry_run = not bool(args.execute)
+    result = drive_api.migrate_drive_storage(
+        cfg=cfg,
+        source_account=args.source,
+        target_account=args.target,
+        source_folder_id=args.source_folder,
+        target_folder_id=args.target_folder,
+        target_folder_name=args.target_name,
+        mode=args.mode,
+        warn_days=warn_days,
+        dry_run=dry_run,
+        permanent_delete=bool(args.permanent_delete),
+        skip_existing=not bool(args.no_skip_existing),
+        allow_expiring_target=bool(args.allow_expiring_target),
+        refresh_gmail=bool(args.refresh_gmail),
+        max_files=args.max_files,
+    )
+
+    config_updated = False
+    if not dry_run and result.get("ok") and not args.no_update_config:
+        target_alias = result.get("targetAccount")
+        target_fid = result.get("targetFolderId")
+        if target_alias:
+            cfg["driveAccount"] = target_alias
+            if target_fid:
+                cfg["driveFolderId"] = target_fid
+                acc = _get_account_entry(cfg, target_alias)
+                if acc is not None:
+                    acc["driveFolderId"] = target_fid
+            cfg["lastMigration"] = {
+                "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "sourceAccount": result.get("sourceAccount"),
+                "targetAccount": target_alias,
+                "targetFolderId": target_fid,
+                "mode": result.get("mode"),
+                "transferredCount": result.get("transferredCount"),
+                "bytesTransferred": result.get("bytesTransferred"),
+            }
+            save_runtime_config(cfg)
+            config_updated = True
+
+    result["configUpdated"] = config_updated
+    emit(result, args.json)
+    return 0 if result.get("ok") else 1
+
+
+def _classify_extension(suffix: str) -> Optional[str]:
+    ext = suffix.lower()
+    for kind, exts in LOCAL_EXTENSIONS.items():
+        if ext in exts:
+            return kind
+    return None
+
+
+def cmd_local_list(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    limit = max(1, min(200, int(args.limit or cfg.get("recentLimit") or 24)))
+    roots = [Path(p) for p in (cfg.get("enabledLocalRoots") or []) if p]
+    if not roots:
+        emit({"ok": True, "roots": [], "entries": [], "note": "尚未配置本地产出目录（enabledLocalRoots）。"}, args.json)
+        return 0
+
+    buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in LOCAL_EXTENSIONS}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in ("node_modules", "__pycache__", ".git")]
+            for fname in filenames:
+                p = Path(dirpath) / fname
+                kind = _classify_extension(p.suffix)
+                if not kind:
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                buckets[kind].append(
+                    {
+                        "name": fname,
+                        "path": str(p),
+                        "root": str(root),
+                        "kind": kind,
+                        "sizeBytes": st.st_size,
+                        "mtime": int(st.st_mtime * 1000),
+                    }
+                )
+
+    for items in buckets.values():
+        items.sort(key=lambda x: x["mtime"], reverse=True)
+
+    # Fair per-category floor + newest fill so image bursts don't crowd out video/audio/records/docs
+    selected: List[Dict[str, Any]] = []
+    seen_paths = set()
+    floor = max(1, min(3, limit // 5))
+    for kind in ("video", "audio", "image", "record", "document"):
+        for item in buckets[kind][:floor]:
+            if item["path"] not in seen_paths and len(selected) < limit:
+                seen_paths.add(item["path"])
+                selected.append(item)
+
+    remainder = [it for items in buckets.values() for it in items if it["path"] not in seen_paths]
+    remainder.sort(key=lambda x: x["mtime"], reverse=True)
+    for item in remainder:
+        if len(selected) >= limit:
+            break
+        selected.append(item)
+
+    selected.sort(key=lambda x: x["mtime"], reverse=True)
+    emit(
+        {
+            "ok": True,
+            "roots": [str(r) for r in roots],
+            "limit": limit,
+            "counts": {k: len(v) for k, v in buckets.items()},
+            "entries": selected,
+        },
+        args.json,
     )
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Google Colab Cowork CLI helper")
+    p = argparse.ArgumentParser(prog="cowork.py", description="Google Colab Cowork — Universal MCP & CLI Backend")
     sub = p.add_subparsers(dest="command", required=True)
 
     p_doc = sub.add_parser("doctor", help="检查本地 Colab / Drive / 目录环境就绪状态")
@@ -667,6 +1152,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_st = sub.add_parser("status", help="查看已启用账号余额、Drive 模型库和本地产出目录")
     p_st.add_argument("--json", action="store_true")
+
+    p_cs = sub.add_parser("config-show", help="查看当前非敏感运行配置")
+    p_cs.add_argument("--json", action="store_true")
+
+    p_cu = sub.add_parser("config-set", help="以 JSON patch 方式更新运行配置")
+    p_cu.add_argument("--patch-json", required=True, help="要合并到 runtime-config.json 的 JSON 对象")
+    p_cu.add_argument("--json", action="store_true")
+
+    p_am = sub.add_parser("account-set-membership", help="设置/更新 Google 账号会员过期时间与 Drive 绑定信息")
+    p_am.add_argument("--account", required=True, help="账号别名")
+    p_am.add_argument("--expires-at", help="会员过期日期（YYYY-MM-DD）")
+    p_am.add_argument("--permanent", action="store_true", help="标记为长期/永久有效账号（不视为即将过期）")
+    p_am.add_argument("--plan", help="会员套餐名称，如 Google One 2TB / Google AI Pro / Colab Pro")
+    p_am.add_argument("--auto-renew", help="是否自动续订: true / false")
+    p_am.add_argument("--email", help="Google 账号邮箱")
+    p_am.add_argument("--drive-folder-id", help="该账号绑定的 Drive 文件夹 ID")
+    p_am.add_argument("--rclone-remote", help="可选 rclone remote 名（如 gdrive_acc1）")
+    p_am.add_argument("--enabled", help="是否启用该账号: true / false")
+    p_am.add_argument("--json", action="store_true")
 
     p_run = sub.add_parser("run-job", help="在已启用的 Colab 账号上运行训练/推理脚本并自动关机核账")
     p_run.add_argument("script", help="本地 Python 脚本路径")
@@ -679,7 +1183,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--mount-drive", action="store_true", help="挂载 Google Drive 模型库到 /content/drive")
     p_run.add_argument("--upload", action="append", help="上传额外文件: LOCAL 或 LOCAL:/remote/path")
     p_run.add_argument("--download", action="append", help="训练后下载远程文件到本地产出目录")
-    p_run.add_argument("--out-dir", help="覆盖本地下载目录（默认使用插件首个已启用产出目录）")
+    p_run.add_argument("--out-dir", help="覆盖本地下载目录（默认使用首个已启用产出目录）")
     p_run.add_argument("--keep", action="store_true", help="保留实例不自动停机（默认强制自动停机）")
     p_run.add_argument("--dry-run", action="store_true", help="仅打印执行计划，不启动实例不花 CU")
     p_run.add_argument("--json", action="store_true")
@@ -691,19 +1195,64 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--all", action="store_true")
     p_stop.add_argument("--json", action="store_true")
 
-    p_dl = sub.add_parser("drive-list", help="列出配置的 Drive 模型库内容")
-    p_dl.add_argument("--subfolder")
+    p_da = sub.add_parser("drive-auth", help="为指定账号执行 Google Drive (+ Gmail 只读) OAuth2 授权")
+    p_da.add_argument("account", help="账号别名")
+    p_da.add_argument("--no-gmail", action="store_true", help="仅请求 Drive 权限，不请求 Gmail 只读权限")
+    p_da.add_argument("--no-browser", action="store_true", help="仅打印授权链接，不自动打开浏览器")
+    p_da.add_argument("--json", action="store_true")
+
+    p_dq = sub.add_parser("drive-quota", help="查询一个或多个 Google 账号的 Drive 存储配额")
+    p_dq.add_argument("--account", help="可选账号别名；省略则查询全部已启用账号")
+    p_dq.add_argument("--json", action="store_true")
+
+    p_dl = sub.add_parser("drive-list", help="列出配置的 Drive 模型库或指定文件夹内容")
+    p_dl.add_argument("--account", help="可选账号别名")
+    p_dl.add_argument("--folder-id", help="可选文件夹 ID（默认读取配置的 driveFolderId 或 root）")
+    p_dl.add_argument("--subfolder", help="可选子文件夹名")
     p_dl.add_argument("--json", action="store_true")
 
     p_di = sub.add_parser("drive-init", help="在配置的 Drive 模型库中初始化标准子目录")
+    p_di.add_argument("--account", help="可选账号别名")
+    p_di.add_argument("--folder-id", help="可选文件夹 ID")
     p_di.add_argument("--json", action="store_true")
 
     p_du = sub.add_parser("drive-upload", help="上传模型/LoRA/文件到配置的 Drive 模型库")
-    p_du.add_argument("file")
-    p_du.add_argument("--subfolder")
+    p_du.add_argument("file", help="待上传本地文件路径")
+    p_du.add_argument("--account", help="可选账号别名")
+    p_du.add_argument("--folder-id", help="可选目标文件夹 ID")
+    p_du.add_argument("--subfolder", help="可选目标子文件夹名")
     p_du.add_argument("--json", action="store_true")
 
     sub.add_parser("drive-snippet", help="输出在 Colab 中读取 Drive 模型库的 Python 模板代码")
+
+    p_rc = sub.add_parser("drive-renewal-check", help="检查 Google 账号会员过期时间与 Drive 配额，识别即将过期账号并推荐迁移目标")
+    p_rc.add_argument("--warn-days", type=int, help="提前预警天数（默认 7 天）")
+    p_rc.add_argument("--refresh-gmail", action="store_true", help="强制从 Gmail 账单/订阅邮件刷新会员过期时间")
+    p_rc.add_argument("--include-disabled", action="store_true", help="包含已停用账号")
+    p_rc.add_argument("--json", action="store_true")
+
+    p_dm = sub.add_parser("drive-migrate", help="将即将过期 Google 账号的 Drive 存储迁移到未过期账号的 Drive")
+    p_dm.add_argument("--source", help="源账号别名（省略则自动选择最紧急的即将过期账号）")
+    p_dm.add_argument("--target", help="目标未过期账号别名（省略则自动选择有效期最长且空间充足的健康账号）")
+    p_dm.add_argument("--source-folder", help="源 Drive 文件夹 ID（省略则迁移源账号绑定目录或整个 My Drive）")
+    p_dm.add_argument("--target-folder", help="目标 Drive 文件夹 ID（省略则在目标根目录自动创建文件夹）")
+    p_dm.add_argument("--target-name", help="目标新建文件夹名称")
+    p_dm.add_argument("--mode", choices=["move", "copy"], default="move", help="move（复制校验后清理源文件）或 copy（仅复制保留源文件）")
+    p_dm.add_argument("--warn-days", type=int, help="判定即将过期的天数阈值（默认 7 天）")
+    exec_group = p_dm.add_mutually_exclusive_group()
+    exec_group.add_argument("--dry-run", action="store_true", help="仅预演迁移计划，不实际移动文件（默认）")
+    exec_group.add_argument("--execute", action="store_true", help="真正执行跨账号迁移")
+    p_dm.add_argument("--permanent-delete", action="store_true", help="move 模式下校验完成后永久删除源文件（默认移入回收站）")
+    p_dm.add_argument("--no-skip-existing", action="store_true", help="不跳过目标已存在的同名同大小/MD5 文件")
+    p_dm.add_argument("--allow-expiring-target", action="store_true", help="允许显式向即将过期账号迁移")
+    p_dm.add_argument("--refresh-gmail", action="store_true", help="迁移前先通过 Gmail 刷新会员到期时间")
+    p_dm.add_argument("--no-update-config", action="store_true", help="迁移成功后不自动将默认 driveAccount/driveFolderId 切换到目标账号")
+    p_dm.add_argument("--max-files", type=int, help="可选：限制单次迁移的最大文件数")
+    p_dm.add_argument("--json", action="store_true")
+
+    p_ll = sub.add_parser("local-list", help="列出本地多产出目录中的最近文件（按五大分类保底）")
+    p_ll.add_argument("--limit", type=int, help="返回最大条数（1-200）")
+    p_ll.add_argument("--json", action="store_true")
     return p
 
 
@@ -716,18 +1265,34 @@ def main() -> int:
             return cmd_doctor(cfg, args.json)
         if args.command == "status":
             return cmd_status(cfg, args.json)
+        if args.command == "config-show":
+            return cmd_config_show(cfg, args.json)
+        if args.command == "config-set":
+            return cmd_config_set(cfg, args)
+        if args.command == "account-set-membership":
+            return cmd_account_set_membership(cfg, args)
         if args.command == "run-job":
             return cmd_run_job(cfg, args)
         if args.command == "stop":
             return cmd_stop(cfg, args)
+        if args.command == "drive-auth":
+            return cmd_drive_auth(cfg, args)
+        if args.command == "drive-quota":
+            return cmd_drive_quota(cfg, args)
         if args.command == "drive-list":
             return cmd_drive_list(cfg, args)
         if args.command == "drive-init":
-            return cmd_drive_init(cfg, args.json)
+            return cmd_drive_init(cfg, args)
         if args.command == "drive-upload":
             return cmd_drive_upload(cfg, args)
         if args.command == "drive-snippet":
             return cmd_drive_snippet(cfg)
+        if args.command == "drive-renewal-check":
+            return cmd_drive_renewal_check(cfg, args)
+        if args.command == "drive-migrate":
+            return cmd_drive_migrate(cfg, args)
+        if args.command == "local-list":
+            return cmd_local_list(cfg, args)
         parser.error(f"unknown command: {args.command}")
         return 2
     except Exception as exc:

@@ -1,0 +1,26 @@
+{
+  "name": "google-colab-cowork-mcp",
+  "version": "2.0.0",
+  "description": "Universal zero-dependency MCP server for multi-account Google Colab compute, Google Drive model library management, and Drive membership-expiration renewal migration.",
+  "type": "module",
+  "bin": {
+    "colab-cowork-mcp": "tools/mcp-server.mjs"
+  },
+  "scripts": {
+    "start": "node tools/mcp-server.mjs",
+    "test:node": "node --test tests/mcp-server.test.mjs",
+    "test:py": "python -B -m unittest discover -s tests -p \"test_*.py\" -v",
+    "test": "npm run test:py && npm run test:node"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "google-colab",
+    "google-drive",
+    "ai-agent",
+    "drive-migration"
+  ]
+}

@@ -1,7 +1,5 @@
-.orca/
 node_modules/
 __pycache__/
 *.pyc
-*.pyo
-cache.json
-settings.json
+.DS_Store
+*.log
