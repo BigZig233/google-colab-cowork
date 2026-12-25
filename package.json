@@ -1,6 +1,6 @@
 {
   "name": "google-colab-cowork-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Universal zero-dependency MCP server for multi-account Google Colab compute, Google Drive model library management, and Drive membership-expiration renewal migration.",
   "type": "module",
   "bin": {

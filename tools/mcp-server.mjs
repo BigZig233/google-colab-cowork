@@ -10,8 +10,9 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { EXTENDED_TOOLS, invokeExtendedTool } from './mcp-tools-extended.mjs'
 
-const SERVER_INFO = { name: 'colab-cowork', version: '2.0.0' }
+const SERVER_INFO = { name: 'colab-cowork', version: '2.1.0' }
 const PROTOCOL_VERSION = '2024-11-05'
 const TOOLS_DIR = dirname(fileURLToPath(import.meta.url))
 const COWORK_PY = join(TOOLS_DIR, 'cowork.py')
@@ -222,7 +223,8 @@ export const TOOLS = [
       },
       additionalProperties: false
     }
-  }
+  },
+  ...EXTENDED_TOOLS
 ]
 
 function runCowork(cliArgs, timeoutMs = 120_000) {
@@ -353,6 +355,8 @@ export async function invokeTool(name, rawArgs) {
     if (args.limit !== undefined) cli.push('--limit', String(args.limit))
     return runCowork(cli, 30_000)
   }
+  const extRes = await invokeExtendedTool(name, args, runCowork)
+  if (extRes !== null) return extRes
   return { ok: false, text: JSON.stringify({ ok: false, error: `Unknown tool: ${name}` }) }
 }
 

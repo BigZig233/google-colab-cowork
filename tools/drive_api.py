@@ -613,6 +613,92 @@ class DriveClient:
             method="DELETE",
         )
 
+    def list_permissions(self, file_id: str) -> List[Dict[str, Any]]:
+        qs = urllib.parse.urlencode(
+            {"fields": "permissions(id,type,role,emailAddress)", "supportsAllDrives": "true"}
+        )
+        data = self._api_json(
+            f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}/permissions?{qs}"
+        )
+        return list(data.get("permissions") or [])
+
+    def ensure_shared(self, file_id: str, target_email: str, role: str = "writer") -> Dict[str, Any]:
+        role_rank = {"reader": 1, "commenter": 2, "writer": 3, "fileOrganizer": 4, "organizer": 5, "owner": 6}
+        want_rank = role_rank.get(role, 1)
+        try:
+            existing = self.list_permissions(file_id)
+        except Exception:
+            existing = []
+        for perm in existing:
+            if str(perm.get("emailAddress") or "").lower() == target_email.lower():
+                cur_role = str(perm.get("role") or "")
+                if role_rank.get(cur_role, 0) >= want_rank:
+                    return {
+                        "permissionId": str(perm.get("id") or ""),
+                        "role": cur_role,
+                        "alreadyShared": True,
+                    }
+                # Upgrade role if existing permission is weaker
+                perm_id = str(perm.get("id") or "")
+                if perm_id:
+                    qs = urllib.parse.urlencode({"supportsAllDrives": "true"})
+                    updated = self._api_json(
+                        f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}/permissions/{urllib.parse.quote(perm_id)}?{qs}",
+                        method="PATCH",
+                        json_body={"role": role},
+                    )
+                    return {
+                        "permissionId": str(updated.get("id") or perm_id),
+                        "role": str(updated.get("role") or role),
+                        "alreadyShared": False,
+                        "upgraded": True,
+                    }
+        perm_id = self.share_file(file_id, target_email, role=role)
+        return {"permissionId": perm_id, "role": role, "alreadyShared": False}
+
+    def find_shortcut(self, target_id: str, parent_id: str = "root") -> Optional[Dict[str, Any]]:
+        entries = self.list_files(parent_id, max_items=500)
+        for item in entries:
+            if item.get("mimeType") == SHORTCUT_MIME:
+                details = item.get("shortcutDetails") or {}
+                if str(details.get("targetId") or "") == str(target_id):
+                    return item
+        return None
+
+    def create_shortcut(
+        self,
+        target_id: str,
+        name: str,
+        parent_id: str = "root",
+        target_mime: str = FOLDER_MIME,
+    ) -> Dict[str, Any]:
+        qs = urllib.parse.urlencode(
+            {"fields": "id,name,mimeType,parents,shortcutDetails", "supportsAllDrives": "true"}
+        )
+        return self._api_json(
+            f"{DRIVE_API_BASE}/files?{qs}",
+            method="POST",
+            json_body={
+                "name": name,
+                "mimeType": SHORTCUT_MIME,
+                "parents": [parent_id],
+                "shortcutDetails": {"targetId": target_id, "targetMimeType": target_mime},
+            },
+        )
+
+    def find_or_create_shortcut(
+        self,
+        target_id: str,
+        name: str,
+        parent_id: str = "root",
+        target_mime: str = FOLDER_MIME,
+    ) -> Dict[str, Any]:
+        existing = self.find_shortcut(target_id=target_id, parent_id=parent_id)
+        if existing:
+            return {"created": False, **existing}
+        created = self.create_shortcut(target_id=target_id, name=name, parent_id=parent_id, target_mime=target_mime)
+        return {"created": True, **created}
+
     def copy_file(self, file_id: str, name: str, parent_id: str) -> Dict[str, Any]:
         qs = urllib.parse.urlencode(
             {"fields": "id,name,mimeType,size,md5Checksum,parents", "supportsAllDrives": "true"}
@@ -1561,3 +1647,284 @@ def migrate_drive_storage(
         }
     )
     return plan_summary
+
+
+def build_oauth_authorize_url(
+    alias: str,
+    cfg: Optional[Dict[str, Any]] = None,
+    include_gmail: bool = True,
+    redirect_uri: str = "http://127.0.0.1:8765/callback",
+) -> Dict[str, Any]:
+    """Build a Google OAuth2 authorization URL for non-blocking 2-step MCP login."""
+    client_id, _ = load_oauth_client_config(cfg)
+    scopes = [SCOPE_DRIVE]
+    if include_gmail:
+        scopes.append(SCOPE_GMAIL_READONLY)
+    state = secrets.token_urlsafe(24)
+    params = urllib.parse.urlencode(
+        {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": " ".join(scopes),
+            "access_type": "offline",
+            "prompt": "consent",
+            "state": state,
+        }
+    )
+    return {
+        "ok": True,
+        "alias": alias,
+        "authUrl": f"{OAUTH_AUTH_URL}?{params}",
+        "redirectUri": redirect_uri,
+        "state": state,
+        "scopes": scopes,
+        "instructions": (
+            "请在浏览器打开 authUrl 并登录目标 Google 账号完成授权；浏览器跳转后（即使页面提示无法连接 localhost），"
+            "复制地址栏完整 URL 或其中的 code 参数，传给 cowork_drive_auth_complete 完成令牌保存。"
+        ),
+    }
+
+
+def _extract_oauth_code(code_or_url: str) -> str:
+    raw = str(code_or_url or "").strip()
+    if not raw:
+        raise DriveApiError("缺少授权码 code 或回调 URL。")
+    if raw.startswith("http://") or raw.startswith("https://") or "code=" in raw:
+        parsed = urllib.parse.urlparse(raw)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if qs.get("error"):
+            raise DriveApiError(f"OAuth 授权失败: {qs['error'][0]}")
+        code = (qs.get("code") or [""])[0].strip()
+        if not code:
+            raise DriveApiError("未能从回调 URL 中解析出 code 参数。")
+        return code
+    return raw
+
+
+def exchange_oauth_code(
+    alias: str,
+    code_or_url: str,
+    redirect_uri: str = "http://127.0.0.1:8765/callback",
+    cfg: Optional[Dict[str, Any]] = None,
+    include_gmail: bool = True,
+    client_factory: Optional[Callable[[str, Dict[str, Any]], DriveClient]] = None,
+) -> Dict[str, Any]:
+    """Exchange an authorization code (or full redirect URL) for Google OAuth2 tokens and store them."""
+    client_id, client_secret = load_oauth_client_config(cfg)
+    code = _extract_oauth_code(code_or_url)
+    scopes = [SCOPE_DRIVE]
+    if include_gmail:
+        scopes.append(SCOPE_GMAIL_READONLY)
+    form = urllib.parse.urlencode(
+        {
+            "code": code,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+        }
+    ).encode("utf-8")
+    _, _, payload = _http_json(
+        OAUTH_TOKEN_URL,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        body=form,
+        timeout=30,
+    )
+    expires_in = int(payload.get("expires_in") or 3600)
+    token_data = {
+        "access_token": payload.get("access_token"),
+        "refresh_token": payload.get("refresh_token"),
+        "expires_at": int(time.time()) + max(60, expires_in - 60),
+        "scope": payload.get("scope") or " ".join(scopes),
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }
+    storage = save_account_token(alias, token_data, cfg)
+    client = client_factory(alias, cfg or {}) if client_factory else DriveClient(alias=alias, cfg=cfg)
+    about = client.about()
+    return {
+        "ok": True,
+        "alias": alias,
+        "email": about.get("email") or "",
+        "scopes": str(token_data.get("scope") or "").split(),
+        "storage": storage,
+        "quota": about,
+    }
+
+
+def share_library_with_accounts(
+    cfg: Dict[str, Any],
+    source_alias: str,
+    target_aliases: List[str],
+    role: str = "writer",
+    folder_id: Optional[str] = None,
+    shortcut_name: Optional[str] = None,
+    client_factory: Optional[Callable[[str, Dict[str, Any]], DriveClient]] = None,
+) -> Dict[str, Any]:
+    """Share source account's Drive library folder with target compute accounts and create MyDrive shortcuts.
+
+    This enables ANY Colab compute account to natively mount source_alias's Google Drive folder at:
+        /content/drive/MyDrive/<shortcut_name>
+    without duplicating files or uploading source_alias OAuth tokens into another account's Colab container.
+    """
+    if role not in ("reader", "writer"):
+        raise DriveApiError(f"不支持的共享角色: {role}（可选 reader 或 writer）")
+    accounts = _normalize_accounts(cfg)
+    acc_map = {a["alias"].lower(): a for a in accounts}
+    src_entry = acc_map.get(source_alias.lower()) or {"alias": source_alias}
+    factory = client_factory or (lambda a, c: DriveClient(alias=a, cfg=c))
+
+    src_client = factory(source_alias, cfg)
+    src_about = src_client.about()
+    folder_name_default = str(cfg.get("driveFolderName") or "模型库")
+
+    resolved_folder_id = (
+        (folder_id or "").strip()
+        or str(src_entry.get("driveFolderId") or "").strip()
+        or str(cfg.get("driveFolderId") or "").strip()
+    )
+    if resolved_folder_id and resolved_folder_id != "root":
+        meta = src_client.get_file(resolved_folder_id)
+        resolved_folder_name = str(meta.get("name") or folder_name_default)
+    else:
+        folder_obj = src_client.find_or_create_folder(folder_name_default, "root")
+        resolved_folder_id = str(folder_obj["id"])
+        resolved_folder_name = str(folder_obj.get("name") or folder_name_default)
+
+    effective_shortcut_name = (shortcut_name or "").strip() or resolved_folder_name
+    results: List[Dict[str, Any]] = []
+
+    for tgt_alias in target_aliases:
+        if tgt_alias.lower() == source_alias.lower():
+            results.append(
+                {
+                    "targetAlias": tgt_alias,
+                    "ok": True,
+                    "sameAccount": True,
+                    "mountPath": f"/content/drive/MyDrive/{resolved_folder_name}",
+                    "shortcutCreated": False,
+                    "note": "与源账号相同，原生挂载即可直接访问。",
+                }
+            )
+            continue
+
+        tgt_entry = acc_map.get(tgt_alias.lower()) or {"alias": tgt_alias}
+        tgt_email = str(tgt_entry.get("email") or "").strip()
+        tgt_client: Optional[DriveClient] = None
+        if client_factory is not None or has_account_token(tgt_alias, cfg):
+            try:
+                tgt_client = factory(tgt_alias, cfg)
+                if not tgt_email:
+                    tgt_email = str((tgt_client.about() or {}).get("email") or "").strip()
+            except Exception:
+                tgt_client = None
+
+        if not tgt_email:
+            results.append(
+                {
+                    "targetAlias": tgt_alias,
+                    "ok": False,
+                    "error": f"目标账号 '{tgt_alias}' 缺少邮箱且未授权 Drive OAuth，请先设置 email 或执行 drive-auth。",
+                }
+            )
+            continue
+
+        try:
+            perm_info = src_client.ensure_shared(resolved_folder_id, tgt_email, role=role)
+            shortcut_info: Optional[Dict[str, Any]] = None
+            shortcut_error: Optional[str] = None
+            if tgt_client is not None:
+                try:
+                    shortcut_info = tgt_client.find_or_create_shortcut(
+                        target_id=resolved_folder_id,
+                        name=effective_shortcut_name,
+                        parent_id="root",
+                    )
+                except Exception as exc:
+                    shortcut_error = str(exc)
+
+            mount_path = (
+                f"/content/drive/MyDrive/{shortcut_info.get('name', effective_shortcut_name)}"
+                if shortcut_info
+                else f"/content/drive/MyDrive/{effective_shortcut_name}"
+            )
+            results.append(
+                {
+                    "targetAlias": tgt_alias,
+                    "targetEmail": tgt_email,
+                    "ok": True,
+                    "role": perm_info.get("role", role),
+                    "alreadyShared": bool(perm_info.get("alreadyShared")),
+                    "permissionId": perm_info.get("permissionId"),
+                    "shortcutId": shortcut_info.get("id") if shortcut_info else None,
+                    "shortcutName": shortcut_info.get("name") if shortcut_info else effective_shortcut_name,
+                    "shortcutCreated": bool(shortcut_info and shortcut_info.get("created")),
+                    "shortcutReady": bool(shortcut_info),
+                    "shortcutError": shortcut_error,
+                    "mountPath": mount_path,
+                    "note": (
+                        f"已共享并在 {tgt_alias} 的 MyDrive 就绪快捷方式，Colab 开启 --mount-drive 后路径为 {mount_path}"
+                        if shortcut_info
+                        else f"已共享给 {tgt_email}；因 {tgt_alias} 未授权 Drive OAuth，请在网页 Drive 将该共享文件夹添加到 MyDrive 快捷方式 '{effective_shortcut_name}'，或先对其执行 drive-auth。"
+                    ),
+                }
+            )
+        except Exception as exc:
+            results.append({"targetAlias": tgt_alias, "targetEmail": tgt_email, "ok": False, "error": str(exc)})
+
+    return {
+        "ok": all(r.get("ok") for r in results),
+        "sourceAlias": source_alias,
+        "sourceEmail": src_about.get("email") or "",
+        "folderId": resolved_folder_id,
+        "folderName": resolved_folder_name,
+        "shortcutName": effective_shortcut_name,
+        "role": role,
+        "targets": results,
+    }
+
+
+def build_rclone_drive_config(
+    alias: str,
+    cfg: Optional[Dict[str, Any]] = None,
+    remote_name: Optional[str] = None,
+    root_folder_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build an rclone.conf stanza for Google Drive using alias's stored OAuth2 token.
+
+    Used for cross-account Colab Drive mounting via `rclone mount` when the user explicitly
+    wants to mount another account's full Drive directly inside a Colab container.
+    """
+    tok = get_valid_token(alias, cfg)
+    client_id = str(tok.get("client_id") or "")
+    client_secret = str(tok.get("client_secret") or "")
+    if not client_id or not client_secret:
+        client_id, client_secret = load_oauth_client_config(cfg)
+    exp_ts = int(tok.get("expires_at") or (time.time() + 3000))
+    expiry_iso = dt.datetime.fromtimestamp(exp_ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rclone_token = json.dumps(
+        {
+            "access_token": str(tok.get("access_token") or ""),
+            "token_type": "Bearer",
+            "refresh_token": str(tok.get("refresh_token") or ""),
+            "expiry": expiry_iso,
+        },
+        separators=(",", ":"),
+    )
+    sec_name = re.sub(r"[^A-Za-z0-9_-]", "_", remote_name or f"gdrive_{alias}")
+    lines = [
+        f"[{sec_name}]",
+        "type = drive",
+        f"client_id = {client_id}",
+        f"client_secret = {client_secret}",
+        "scope = drive",
+        f"token = {rclone_token}",
+    ]
+    if root_folder_id and root_folder_id != "root":
+        lines.append(f"root_folder_id = {root_folder_id}")
+    return {
+        "remoteName": sec_name,
+        "configText": "\n".join(lines) + "\n",
+    }

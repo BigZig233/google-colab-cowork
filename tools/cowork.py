@@ -53,6 +53,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import drive_api  # noqa: E402
+import orchestrator  # noqa: E402
 
 
 VALID_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -322,15 +323,15 @@ def pick_account(cfg: Dict[str, Any], requested: Optional[str], allow_disabled: 
     accounts, err = query_enabled_usage(cfg)
     if err:
         raise RuntimeError(err)
-    candidates = [a for a in accounts if not a.get("unauthenticated")]
+    strategy = str(cfg.get("accountStrategy") or "expiring_first")
+    candidates = orchestrator.rank_accounts_for_compute(
+        cfg=cfg,
+        live_accounts=accounts,
+        strategy=strategy if strategy in orchestrator.VALID_STRATEGIES else "expiring_first",
+        min_cu=0.0,
+    )
     if not candidates:
         raise RuntimeError("没有可用的已登录 Colab 账号。请先运行 `python -B tools/colabx.py login <alias>` 完成授权登录。")
-    candidates.sort(
-        key=lambda a: (
-            a.get("active") if a.get("active") is not None else 99,
-            -(a.get("balance") if a.get("balance") is not None else -1.0),
-        )
-    )
     return str(candidates[0]["alias"]), accounts
 
 def _parse_bool_flag(raw: Any) -> Optional[bool]:
@@ -1143,6 +1144,212 @@ def cmd_local_list(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
+
+
+def _split_csv_or_list(values: Optional[List[str]]) -> List[str]:
+    out: List[str] = []
+    for item in values or []:
+        for part in str(item).split(","):
+            s = part.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def cmd_gpu_snipe(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    res = orchestrator.snipe_gpu(
+        cfg=cfg,
+        gpu_priority=_split_csv_or_list(args.gpu_priority),
+        tpu_priority=_split_csv_or_list(args.tpu_priority),
+        accounts=_split_csv_or_list(args.accounts) or None,
+        strategy=args.strategy or str(cfg.get("accountStrategy") or "expiring_first"),
+        min_cu=float(args.min_cu),
+        min_vram_gb=args.min_vram_gb,
+        high_mem=bool(args.high_mem),
+        mount_drive=bool(args.mount_drive),
+        drive_account=args.drive_account,
+        cross_drive_mode=args.cross_drive_mode,
+        cross_drive_role=args.cross_drive_role,
+        session_prefix=args.session_prefix,
+        max_wait_seconds=int(args.max_wait_seconds),
+        poll_interval=int(args.poll_interval),
+        max_attempts=int(args.max_attempts),
+        verify_gpu=not bool(args.no_verify_gpu),
+        dry_run=bool(args.dry_run),
+    )
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_job_submit(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    spec: Dict[str, Any] = {
+        "jobId": args.job_id,
+        "script": args.script,
+        "scriptArgs": list(args.script_arg or []),
+        "accounts": _split_csv_or_list(args.accounts),
+        "strategy": args.strategy or str(cfg.get("accountStrategy") or "expiring_first"),
+        "gpuPriority": _split_csv_or_list(args.gpu_priority),
+        "tpuPriority": _split_csv_or_list(args.tpu_priority),
+        "highMem": bool(args.high_mem),
+        "minCu": float(args.min_cu),
+        "minVramGb": args.min_vram_gb,
+        "verifyGpu": not bool(args.no_verify_gpu),
+        "snipeMaxWaitSeconds": int(args.snipe_max_wait),
+        "snipePollInterval": int(args.snipe_poll_interval),
+        "snipeMaxAttempts": int(args.snipe_max_attempts),
+        "mountDrive": not bool(args.no_mount_drive),
+        "driveAccount": args.drive_account,
+        "crossDriveMode": args.cross_drive_mode,
+        "crossDriveRole": args.cross_drive_role,
+        "autoResume": not bool(args.no_auto_resume),
+        "maxRelays": int(args.max_relays),
+        "relayDelaySeconds": int(args.relay_delay),
+        "checkpointDir": args.checkpoint_dir,
+        "checkpointPatterns": _split_csv_or_list(args.checkpoint_pattern) or None,
+        "resumeArg": args.resume_arg,
+        "enableCache": not bool(args.no_cache),
+        "cacheArchive": args.cache_archive,
+        "uploads": list(args.upload or []),
+        "downloads": list(args.download or []),
+        "outDir": args.out_dir,
+        "keepOnSuccess": bool(args.keep_on_success),
+        "maxCuBudget": args.max_cu_budget,
+        "maxRuntimeMinutes": args.max_runtime_min,
+        "idleGpuMinutes": args.idle_gpu_min,
+        "stepTimeoutSeconds": int(args.step_timeout),
+    }
+    res = orchestrator.submit_job(cfg=cfg, spec=spec, dry_run=bool(args.dry_run), sync=bool(args.sync))
+    emit(res, args.json)
+    return 0 if res.get("ok") or res.get("status") == "completed" else 1
+
+
+def cmd_job_status(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    if args.job_id:
+        job = orchestrator.load_job_state(args.job_id, cfg)
+        emit({"ok": True, "job": job}, args.json)
+        return 0
+    jobs = orchestrator.list_jobs(cfg, limit=int(args.limit))
+    emit({"ok": True, "count": len(jobs), "jobs": jobs}, args.json)
+    return 0
+
+
+def cmd_job_logs(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    res = orchestrator.read_job_logs(args.job_id, cfg=cfg, tail=int(args.tail))
+    emit(res, args.json)
+    return 0
+
+
+def cmd_job_cancel(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    res = orchestrator.cancel_job(args.job_id, cfg=cfg)
+    emit(res, args.json)
+    return 0
+
+
+def cmd_job_worker(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    res = orchestrator.run_managed_job(args.job_id, cfg=cfg)
+    return 0 if res.get("status") in ("completed", "cancelled") else 1
+
+
+def cmd_colab_exec(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    if not VALID_ALIAS_RE.match(args.account):
+        raise RuntimeError(f"无效的账号别名: {args.account}")
+    if not VALID_SESSION_RE.match(args.session):
+        raise RuntimeError(f"无效的会话名: {args.session}")
+    res = orchestrator.colab_exec(cfg, args.account, args.session, args.command_str, timeout=int(args.timeout))
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_reap_orphans(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    dry_run = not bool(args.execute)
+    res = orchestrator.reap_orphans(
+        cfg=cfg,
+        accounts=_split_csv_or_list(args.accounts) or None,
+        check_gpu_idle=not bool(args.no_gpu_check),
+        idle_util_threshold=float(args.idle_threshold),
+        stop_all=bool(args.stop_all),
+        dry_run=dry_run,
+    )
+    emit(res, args.json)
+    return 0
+
+
+def cmd_drive_share_library(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    source = _resolve_drive_account(cfg, args.source)
+    targets = _split_csv_or_list(args.targets)
+    if not targets:
+        targets = [a["alias"] for a in (cfg.get("accounts") or []) if a.get("enabled", True) and a["alias"].lower() != source.lower()]
+    if not targets:
+        raise RuntimeError("请通过 --targets 指定至少一个目标算力账号，或在配置中启用多个账号。")
+    res = drive_api.share_library_with_accounts(
+        cfg=cfg,
+        source_alias=source,
+        target_aliases=targets,
+        role=args.role,
+        folder_id=args.folder_id,
+        shortcut_name=args.shortcut_name,
+    )
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_drive_auth_url(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    alias = str(args.account or "").strip()
+    if not VALID_ALIAS_RE.match(alias):
+        raise RuntimeError(f"无效的账号别名: {alias}")
+    res = drive_api.build_oauth_authorize_url(
+        alias=alias,
+        cfg=cfg,
+        include_gmail=not bool(args.no_gmail),
+        redirect_uri=args.redirect_uri,
+    )
+    emit(res, args.json)
+    return 0
+
+
+def cmd_drive_auth_complete(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    alias = str(args.account or "").strip()
+    if not VALID_ALIAS_RE.match(alias):
+        raise RuntimeError(f"无效的账号别名: {alias}")
+    res = drive_api.exchange_oauth_code(
+        alias=alias,
+        code_or_url=args.code_or_url,
+        redirect_uri=args.redirect_uri,
+        cfg=cfg,
+        include_gmail=not bool(args.no_gmail),
+    )
+    accounts = list(cfg.get("accounts") or [])
+    acc = next((a for a in accounts if str(a.get("alias", "")).lower() == alias.lower()), None)
+    if acc is None:
+        acc = {"alias": alias, "enabled": True}
+        accounts.append(acc)
+    if res.get("email"):
+        acc["email"] = res["email"]
+    cfg["accounts"] = accounts
+    if not cfg.get("driveAccount"):
+        cfg["driveAccount"] = alias
+    save_runtime_config(cfg)
+    emit(res, args.json)
+    return 0
+
+
+def cmd_webhook_test(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    extra = []
+    if args.url:
+        extra.append({"name": "inline-test", "type": args.type or "generic", "url": args.url, "chatId": args.chat_id or ""})
+    results = orchestrator.dispatch_webhooks(
+        cfg=cfg,
+        event="test",
+        title=args.title or "Google Colab Cowork MCP 测试通知",
+        message=args.message or "Webhook 连通性测试成功。",
+        data={"test": True},
+        extra_webhooks=extra,
+    )
+    ok = bool(results) and all(r.get("ok") for r in results)
+    emit({"ok": ok, "sentCount": len(results), "results": results}, args.json)
+    return 0 if ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cowork.py", description="Google Colab Cowork — Universal MCP & CLI Backend")
     sub = p.add_subparsers(dest="command", required=True)
@@ -1253,6 +1460,128 @@ def build_parser() -> argparse.ArgumentParser:
     p_ll = sub.add_parser("local-list", help="列出本地多产出目录中的最近文件（按五大分类保底）")
     p_ll.add_argument("--limit", type=int, help="返回最大条数（1-200）")
     p_ll.add_argument("--json", action="store_true")
+
+    p_snipe = sub.add_parser("gpu-snipe", help="一键多账号/多卡型优先级抢卡 + nvidia-smi 验卡")
+    p_snipe.add_argument("--gpu-priority", action="append", help="GPU 优先级（可多次传或逗号分隔，如 H100,A100,L4）")
+    p_snipe.add_argument("--tpu-priority", action="append", help="TPU 优先级（如 V6E1,V5E1）")
+    p_snipe.add_argument("--accounts", action="append", help="限定参与抢卡的账号列表（可逗号分隔）")
+    p_snipe.add_argument("--strategy", choices=["expiring_first", "highest_balance", "round_robin"], help="账号排序策略")
+    p_snipe.add_argument("--min-cu", type=float, default=0.5, help="参与抢卡的最低 CU 余额（默认 0.5）")
+    p_snipe.add_argument("--min-vram-gb", type=float, help="验卡最低显存要求（GB）")
+    p_snipe.add_argument("--high-mem", action="store_true")
+    p_snipe.add_argument("--mount-drive", action="store_true")
+    p_snipe.add_argument("--drive-account", help="要挂载的 Drive 所属账号（可与算力账号不同）")
+    p_snipe.add_argument("--cross-drive-mode", choices=["auto", "shortcut", "rclone", "none"], default="auto")
+    p_snipe.add_argument("--cross-drive-role", choices=["reader", "writer"], default="writer")
+    p_snipe.add_argument("--session-prefix", default="snipe")
+    p_snipe.add_argument("--max-wait-seconds", type=int, default=300)
+    p_snipe.add_argument("--poll-interval", type=int, default=15)
+    p_snipe.add_argument("--max-attempts", type=int, default=20)
+    p_snipe.add_argument("--no-verify-gpu", action="store_true")
+    p_snipe.add_argument("--dry-run", action="store_true")
+    p_snipe.add_argument("--json", action="store_true")
+
+    p_js = sub.add_parser("job-submit", help="提交异步/同步长训练任务（支持抢卡、跨账号 Drive 挂载、自动断点续训接力、预算熔断）")
+    p_js.add_argument("script", help="本地 Python 训练/推理脚本路径")
+    p_js.add_argument("--job-id", help="可选自定义任务 ID（复用同一 ID 可继续上次断点目录）")
+    p_js.add_argument("--script-arg", action="append", help="传给训练脚本的额外参数（可重复）")
+    p_js.add_argument("--accounts", action="append", help="限定参与调度的账号列表")
+    p_js.add_argument("--strategy", choices=["expiring_first", "highest_balance", "round_robin"])
+    p_js.add_argument("--gpu-priority", action="append", help="GPU 优先级序列，如 A100,L4,T4")
+    p_js.add_argument("--tpu-priority", action="append", help="TPU 优先级序列")
+    p_js.add_argument("--high-mem", action="store_true")
+    p_js.add_argument("--min-cu", type=float, default=0.5)
+    p_js.add_argument("--min-vram-gb", type=float)
+    p_js.add_argument("--no-verify-gpu", action="store_true")
+    p_js.add_argument("--snipe-max-wait", type=int, default=300)
+    p_js.add_argument("--snipe-poll-interval", type=int, default=15)
+    p_js.add_argument("--snipe-max-attempts", type=int, default=20)
+    p_js.add_argument("--no-mount-drive", action="store_true")
+    p_js.add_argument("--drive-account", help="模型库与 Checkpoint 所在 Drive 账号（支持跨账号挂载）")
+    p_js.add_argument("--cross-drive-mode", choices=["auto", "shortcut", "rclone", "none"], default="auto")
+    p_js.add_argument("--cross-drive-role", choices=["reader", "writer"], default="writer")
+    p_js.add_argument("--no-auto-resume", action="store_true")
+    p_js.add_argument("--max-relays", type=int, default=5, help="最大自动续训接力次数（默认 5）")
+    p_js.add_argument("--relay-delay", type=int, default=10, help="断线后接力等待秒数（默认 10）")
+    p_js.add_argument("--checkpoint-dir", help="自定义远端 Checkpoint 目录")
+    p_js.add_argument("--checkpoint-pattern", action="append", help="自动识别最新断点的文件名 glob 模式")
+    p_js.add_argument("--resume-arg", help="检测到最新断点时自动追加给脚本的 CLI 参数名（如 --resume 或 --resume_from_checkpoint）")
+    p_js.add_argument("--no-cache", action="store_true", help="禁用 Drive 持久化 HF/Torch/Pip 缓存")
+    p_js.add_argument("--cache-archive", help="可选：Drive .cowork_cache 目录内的预装环境压缩包（如 venv.tar.zst）")
+    p_js.add_argument("--upload", action="append", default=[])
+    p_js.add_argument("--download", action="append", default=[])
+    p_js.add_argument("--out-dir")
+    p_js.add_argument("--keep-on-success", action="store_true")
+    p_js.add_argument("--max-cu-budget", type=float, help="CU 预算熔断上限")
+    p_js.add_argument("--max-runtime-min", type=float, help="最长运行时长熔断（分钟）")
+    p_js.add_argument("--idle-gpu-min", type=float, help="GPU 持续空闲熔断（分钟）")
+    p_js.add_argument("--step-timeout", type=int, default=7200)
+    p_js.add_argument("--sync", action="store_true", help="同步阻塞执行（默认后台异步执行）")
+    p_js.add_argument("--dry-run", action="store_true")
+    p_js.add_argument("--json", action="store_true")
+
+    p_jst = sub.add_parser("job-status", help="查询单个异步任务状态或列出最近任务")
+    p_jst.add_argument("--job-id", help="任务 ID（不传则列出最近任务）")
+    p_jst.add_argument("--limit", type=int, default=20)
+    p_jst.add_argument("--json", action="store_true")
+
+    p_jlg = sub.add_parser("job-logs", help="查看异步任务实时日志尾部")
+    p_jlg.add_argument("--job-id", required=True)
+    p_jlg.add_argument("--tail", type=int, default=120)
+    p_jlg.add_argument("--json", action="store_true")
+
+    p_jcn = sub.add_parser("job-cancel", help="取消异步任务并立即停机释放 Colab GPU")
+    p_jcn.add_argument("--job-id", required=True)
+    p_jcn.add_argument("--json", action="store_true")
+
+    p_jw = sub.add_parser("_job-worker", help=argparse.SUPPRESS)
+    p_jw.add_argument("--job-id", required=True)
+
+    p_ex = sub.add_parser("colab-exec", help="在已保持的 Colab 会话内直接执行调试/监控命令")
+    p_ex.add_argument("--account", required=True)
+    p_ex.add_argument("--session", required=True)
+    p_ex.add_argument("--command", dest="command_str", required=True)
+    p_ex.add_argument("--timeout", type=int, default=300)
+    p_ex.add_argument("--json", action="store_true")
+
+    p_rp = sub.add_parser("reap-orphans", help="巡检并清理未受控/空闲的 Colab 孤儿实例（默认 dry-run）")
+    p_rp.add_argument("--accounts", action="append")
+    p_rp.add_argument("--no-gpu-check", action="store_true")
+    p_rp.add_argument("--idle-threshold", type=float, default=5.0)
+    p_rp.add_argument("--stop-all", action="store_true")
+    rp_g = p_rp.add_mutually_exclusive_group()
+    rp_g.add_argument("--dry-run", action="store_true")
+    rp_g.add_argument("--execute", action="store_true")
+    p_rp.add_argument("--json", action="store_true")
+
+    p_dsl = sub.add_parser("drive-share-library", help="将主模型库共享给其他算力账号并自动在对方 MyDrive 创建快捷方式（实现跨账号原生挂载）")
+    p_dsl.add_argument("--source", help="源存储账号别名（默认 driveAccount）")
+    p_dsl.add_argument("--targets", action="append", help="目标算力账号列表（可逗号分隔；默认其余启用账号）")
+    p_dsl.add_argument("--role", choices=["reader", "writer"], default="writer")
+    p_dsl.add_argument("--folder-id", help="要共享的 Drive 文件夹 ID")
+    p_dsl.add_argument("--shortcut-name", help="目标账号 MyDrive 下的快捷方式名称")
+    p_dsl.add_argument("--json", action="store_true")
+
+    p_dau = sub.add_parser("drive-auth-url", help="生成非阻塞 OAuth2 授权链接（适合 MCP 对话内引导授权）")
+    p_dau.add_argument("account", help="账号别名")
+    p_dau.add_argument("--no-gmail", action="store_true")
+    p_dau.add_argument("--redirect-uri", default="http://127.0.0.1:8765/callback")
+    p_dau.add_argument("--json", action="store_true")
+
+    p_dac = sub.add_parser("drive-auth-complete", help="用 OAuth2 回调 URL 或授权码完成令牌保存")
+    p_dac.add_argument("account", help="账号别名")
+    p_dac.add_argument("--code", dest="code_or_url", required=True, help="浏览器回调完整 URL 或 code 参数")
+    p_dac.add_argument("--redirect-uri", default="http://127.0.0.1:8765/callback")
+    p_dac.add_argument("--no-gmail", action="store_true")
+    p_dac.add_argument("--json", action="store_true")
+
+    p_wh = sub.add_parser("webhook-test", help="发送测试通知到已配置的 Webhook（飞书/钉钉/企微/Telegram/通用）")
+    p_wh.add_argument("--url", help="可选临时测试 Webhook URL")
+    p_wh.add_argument("--type", choices=["generic", "feishu", "dingtalk", "wecom", "telegram"], default="generic")
+    p_wh.add_argument("--chat-id", help="Telegram chat_id")
+    p_wh.add_argument("--title")
+    p_wh.add_argument("--message")
+    p_wh.add_argument("--json", action="store_true")
     return p
 
 
@@ -1293,6 +1622,30 @@ def main() -> int:
             return cmd_drive_migrate(cfg, args)
         if args.command == "local-list":
             return cmd_local_list(cfg, args)
+        if args.command == "gpu-snipe":
+            return cmd_gpu_snipe(cfg, args)
+        if args.command == "job-submit":
+            return cmd_job_submit(cfg, args)
+        if args.command == "job-status":
+            return cmd_job_status(cfg, args)
+        if args.command == "job-logs":
+            return cmd_job_logs(cfg, args)
+        if args.command == "job-cancel":
+            return cmd_job_cancel(cfg, args)
+        if args.command == "_job-worker":
+            return cmd_job_worker(cfg, args)
+        if args.command == "colab-exec":
+            return cmd_colab_exec(cfg, args)
+        if args.command == "reap-orphans":
+            return cmd_reap_orphans(cfg, args)
+        if args.command == "drive-share-library":
+            return cmd_drive_share_library(cfg, args)
+        if args.command == "drive-auth-url":
+            return cmd_drive_auth_url(cfg, args)
+        if args.command == "drive-auth-complete":
+            return cmd_drive_auth_complete(cfg, args)
+        if args.command == "webhook-test":
+            return cmd_webhook_test(cfg, args)
         parser.error(f"unknown command: {args.command}")
         return 2
     except Exception as exc:
