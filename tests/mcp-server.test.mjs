@@ -9,17 +9,17 @@ import { handleRpcMessage, TOOLS } from "../tools/mcp-server.mjs"
 
 const MCP_SERVER_PATH = fileURLToPath(new URL("../tools/mcp-server.mjs", import.meta.url))
 
-test("MCP server exposes all 25 universal tools with zero Orca branding", async () => {
+test("MCP server exposes all 37 universal tools with zero Orca branding", async () => {
   const initResp = await handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })
   assert.equal(initResp.result.serverInfo.name, "colab-cowork")
-  assert.equal(initResp.result.serverInfo.version, "2.1.0")
+  assert.equal(initResp.result.serverInfo.version, "3.0.0")
 
   const pingResp = await handleRpcMessage({ jsonrpc: "2.0", id: 2, method: "ping", params: {} })
   assert.deepEqual(pingResp.result, {})
 
   const listResp = await handleRpcMessage({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} })
   const names = listResp.result.tools.map(t => t.name)
-  assert.equal(names.length, 25)
+  assert.equal(names.length, 37)
   for (const expected of [
     "cowork_doctor",
     "cowork_config_get",
@@ -45,7 +45,19 @@ test("MCP server exposes all 25 universal tools with zero Orca branding", async 
     "cowork_drive_share_library",
     "cowork_drive_auth_start",
     "cowork_drive_auth_complete",
-    "cowork_webhook_test"
+    "cowork_webhook_test",
+    "cowork_hub_deploy_bundle",
+    "cowork_hub_status",
+    "cowork_llm_plan",
+    "cowork_cluster_up",
+    "cowork_cluster_status",
+    "cowork_cluster_scale",
+    "cowork_diloco_create",
+    "cowork_pipeline_create",
+    "cowork_sweep_create",
+    "cowork_sweep_status",
+    "cowork_rl_create",
+    "cowork_rl_status"
   ]) {
     assert.ok(names.includes(expected), "Missing tool: " + expected)
   }
@@ -239,7 +251,7 @@ test("MCP stdio process responds to both newline-delimited JSON and Content-Leng
         const msg = JSON.parse(out.trim())
         try {
           assert.equal(msg.id, 42)
-          assert.equal(msg.result.serverInfo.version, "2.1.0")
+          assert.equal(msg.result.serverInfo.version, "3.0.0")
           child.kill()
           resolve()
         } catch (err) {
@@ -265,7 +277,7 @@ test("MCP stdio process responds to both newline-delimited JSON and Content-Leng
           try {
             const msg = JSON.parse(body)
             assert.equal(msg.id, 99)
-            assert.equal(msg.result.tools.length, 25)
+            assert.equal(msg.result.tools.length, 37)
             child.kill()
             resolve()
           } catch (err) {
@@ -279,4 +291,130 @@ test("MCP stdio process responds to both newline-delimited JSON and Content-Leng
     const req = JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list", params: {} })
     child.stdin.write("Content-Length: " + Buffer.byteLength(req, "utf8") + "\r\n\r\n" + req)
   })
+})
+
+test("MCP v3.0 cluster tools work end-to-end with a live Control Hub server", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "colab-cowork-cluster-mcp-"))
+  const prevCfg = process.env.COLAB_COWORK_CONFIG
+  const prevClusters = process.env.COLAB_COWORK_CLUSTERS_DIR
+  const hubScript = fileURLToPath(new URL("../tools/cluster_hub.py", import.meta.url))
+  const hubToken = "mcp-test-hub-token"
+  const hubPort = 18765 + Math.floor(Math.random() * 5000)
+  const hubUrl = `http://127.0.0.1:${hubPort}`
+
+  const hubProc = spawn("python", ["-B", hubScript, "serve", "--host", "127.0.0.1", "--port", String(hubPort), "--data-dir", join(tempDir, "hub-data"), "--token", hubToken], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, COLAB_HUB_QUIET: "1" }
+  })
+
+  try {
+    // Wait until /health responds
+    const deadline = Date.now() + 8000
+    let ready = false
+    while (Date.now() < deadline) {
+      try {
+        const r = await fetch(`${hubUrl}/health`)
+        if (r.ok) { ready = true; break }
+      } catch {}
+      await new Promise(r => setTimeout(r, 120))
+    }
+    assert.ok(ready, "Live Control Hub did not start within 8s")
+
+    process.env.COLAB_COWORK_CONFIG = join(tempDir, "runtime-config.json")
+    process.env.COLAB_COWORK_CLUSTERS_DIR = join(tempDir, "clusters")
+
+    // 1. 700B LLM planner
+    const planResp = await handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 201,
+      method: "tools/call",
+      params: {
+        name: "cowork_llm_plan",
+        arguments: {
+          params_b: 700,
+          method: "qlora",
+          quantization: "nf4",
+          hub_ram_gb: 200,
+          workers: Array.from({ length: 8 }, (_, i) => ({ worker_id: `a80-${i}`, gpu_name: "A100-80GB", vram_gb: 80 }))
+        }
+      }
+    })
+    assert.equal(planResp.result.isError, false)
+    const planData = JSON.parse(planResp.result.content[0].text)
+    assert.equal(planData.recommendedMode, "pipeline_shard")
+    assert.equal(planData.stages.length, 8)
+
+    // 2. Hub deploy bundle
+    const bundleResp = await handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 202,
+      method: "tools/call",
+      params: {
+        name: "cowork_hub_deploy_bundle",
+        arguments: { output_dir: join(tempDir, "deploy"), public_host: "203.0.113.10", relay_max_ram_gb: 64 }
+      }
+    })
+    assert.equal(bundleResp.result.isError, false)
+    assert.equal(JSON.parse(bundleResp.result.content[0].text).files.length, 6)
+
+    // 3. Hub live status + DiLoCo + 700B Pipeline + Sweep + Dual-mode RL creation
+    const stResp = await handleRpcMessage({
+      jsonrpc: "2.0", id: 203, method: "tools/call",
+      params: { name: "cowork_hub_status", arguments: { hub_url: hubUrl, hub_token: hubToken } }
+    })
+    assert.equal(stResp.result.isError, false)
+    assert.equal(JSON.parse(stResp.result.content[0].text).hubVersion, "3.0.0")
+
+    const diResp = await handleRpcMessage({
+      jsonrpc: "2.0", id: 204, method: "tools/call",
+      params: { name: "cowork_diloco_create", arguments: { run_id: "di-mcp", mode: "diloco_lora", quorum: 2, hub_url: hubUrl, hub_token: hubToken } }
+    })
+    assert.equal(diResp.result.isError, false)
+    assert.equal(JSON.parse(diResp.result.content[0].text).runId, "di-mcp")
+
+    const ppResp = await handleRpcMessage({
+      jsonrpc: "2.0", id: 205, method: "tools/call",
+      params: { name: "cowork_pipeline_create", arguments: { run_id: "pp-mcp", params_b: 700, num_stages: 8, hub_url: hubUrl, hub_token: hubToken } }
+    })
+    assert.equal(ppResp.result.isError, false)
+    assert.equal(JSON.parse(ppResp.result.content[0].text).stages.length, 8)
+
+    const swResp = await handleRpcMessage({
+      jsonrpc: "2.0", id: 206, method: "tools/call",
+      params: {
+        name: "cowork_sweep_create",
+        arguments: { sweep_id: "sw-mcp", strategy: "tpe", max_trials: 12, search_space: { lr: { type: "log_uniform", low: 1e-5, high: 1e-3 } }, hub_url: hubUrl, hub_token: hubToken }
+      }
+    })
+    assert.equal(swResp.result.isError, false)
+    const swSt = await handleRpcMessage({
+      jsonrpc: "2.0", id: 207, method: "tools/call",
+      params: { name: "cowork_sweep_status", arguments: { sweep_id: "sw-mcp", hub_url: hubUrl, hub_token: hubToken } }
+    })
+    assert.equal(swSt.result.isError, false)
+    assert.equal(JSON.parse(swSt.result.content[0].text).sweepId, "sw-mcp")
+
+    const rlResp = await handleRpcMessage({
+      jsonrpc: "2.0", id: 208, method: "tools/call",
+      params: {
+        name: "cowork_rl_create",
+        arguments: { run_id: "rl-mcp", mode: "llm_rl", algorithm: "grpo", group_size: 8, prompts: [{ prompt: "2+2?", answer: "4" }], hub_url: hubUrl, hub_token: hubToken }
+      }
+    })
+    assert.equal(rlResp.result.isError, false)
+    const rlSt = await handleRpcMessage({
+      jsonrpc: "2.0", id: 209, method: "tools/call",
+      params: { name: "cowork_rl_status", arguments: { run_id: "rl-mcp", hub_url: hubUrl, hub_token: hubToken } }
+    })
+    assert.equal(rlSt.result.isError, false)
+    assert.equal(JSON.parse(rlSt.result.content[0].text).tasks.pending, 1)
+  } finally {
+    hubProc.kill()
+    await new Promise(r => setTimeout(r, 250))
+    if (prevCfg === undefined) delete process.env.COLAB_COWORK_CONFIG
+    else process.env.COLAB_COWORK_CONFIG = prevCfg
+    if (prevClusters === undefined) delete process.env.COLAB_COWORK_CLUSTERS_DIR
+    else process.env.COLAB_COWORK_CLUSTERS_DIR = prevClusters
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {})
+  }
 })

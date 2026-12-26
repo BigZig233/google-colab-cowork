@@ -53,7 +53,8 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import drive_api  # noqa: E402
-import orchestrator  # noqa: E402
+import orchestrator
+import cluster_manager  # noqa: E402
 
 
 VALID_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -105,6 +106,8 @@ def _normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     data.setdefault("driveFolderName", "模型库")
     data.setdefault("driveSubfolders", ["diffusion_models", "text_encoders", "loras", "vae", "checkpoints"])
     data.setdefault("renewalWarnDays", 7)
+    data.setdefault("hubUrl", os.environ.get("COLAB_HUB_URL") or "")
+    data.setdefault("hubToken", os.environ.get("COLAB_HUB_TOKEN") or "")
 
     # Normalize accounts list & enabledAccounts consistently
     raw_accounts = data.get("accounts") or []
@@ -1350,6 +1353,133 @@ def cmd_webhook_test(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+
+# ---------------------------------------------------------------------------
+# Cluster v3.0 Commands (Self-Hosted Hub, 700B+ LLM/LoRA, Sweeps, Dual-Mode RL)
+# ---------------------------------------------------------------------------
+
+def _parse_json_arg(raw: Optional[str], default: Any) -> Any:
+    if not raw:
+        return default
+    return json.loads(raw)
+
+
+def cmd_hub_deploy_bundle(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    res = cluster_manager.generate_hub_deploy_bundle(
+        Path(args.output_dir),
+        public_host=args.public_host,
+        port=args.port,
+        data_dir=args.data_dir,
+        relay_max_ram_gb=args.relay_max_ram_gb,
+        auth_token=args.token,
+        enable_tls_domain=args.tls_domain or "",
+    )
+    emit(res, args.json)
+    return 0
+
+
+def cmd_hub_status(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    res = cluster_manager.hub_status(cfg, hub_url=args.hub_url, hub_token=args.hub_token)
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_llm_plan(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    workers = _parse_json_arg(args.workers_json, [])
+    res = cluster_manager.llm_plan(
+        params_b=args.params_b,
+        method=args.method,
+        quantization=args.quantization,
+        workers=workers,
+        num_layers=args.num_layers,
+        hidden_size=args.hidden_size,
+        lora_rank=args.lora_rank,
+        seq_len=args.seq_len,
+        micro_batch_size=args.micro_batch_size,
+        hub_ram_gb=args.hub_ram_gb,
+    )
+    emit(res, args.json)
+    return 0
+
+
+def cmd_cluster_up(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    roles = _parse_json_arg(args.roles_json, [])
+    res = cluster_manager.cluster_up(
+        cfg,
+        name=args.name or "",
+        roles=roles,
+        hub_url=args.hub_url,
+        hub_token=args.hub_token,
+        strategy=args.strategy,
+        max_cu_budget=args.max_cu_budget,
+        allow_shared_account=args.allow_shared_account,
+        dry_run=args.dry_run,
+    )
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_cluster_status(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    res = cluster_manager.cluster_status(cfg, cluster_id=args.cluster_id, hub_url=args.hub_url, hub_token=args.hub_token)
+    emit(res, args.json)
+    return 0
+
+
+def cmd_cluster_scale(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    res = cluster_manager.cluster_scale_or_heal(
+        cfg,
+        args.cluster_id,
+        action=args.action,
+        role=args.role,
+        target_count=args.target_count,
+        hub_url=args.hub_url,
+        hub_token=args.hub_token,
+        dry_run=args.dry_run,
+    )
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_diloco_create(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    spec = _parse_json_arg(args.spec_json, {})
+    res = cluster_manager.diloco_create(cfg, spec, hub_url=args.hub_url, hub_token=args.hub_token)
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_pipeline_create(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    spec = _parse_json_arg(args.spec_json, {})
+    res = cluster_manager.pipeline_create(cfg, spec, hub_url=args.hub_url, hub_token=args.hub_token)
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_sweep_create(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    spec = _parse_json_arg(args.spec_json, {})
+    res = cluster_manager.sweep_create(cfg, spec, hub_url=args.hub_url, hub_token=args.hub_token)
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_sweep_status(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    res = cluster_manager.sweep_status(cfg, args.sweep_id, top_k=args.top_k, hub_url=args.hub_url, hub_token=args.hub_token)
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_rl_create(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    spec = _parse_json_arg(args.spec_json, {})
+    res = cluster_manager.rl_create(cfg, spec, hub_url=args.hub_url, hub_token=args.hub_token)
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_rl_status(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    res = cluster_manager.rl_status(cfg, args.run_id, hub_url=args.hub_url, hub_token=args.hub_token)
+    emit(res, args.json)
+    return 0 if res.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cowork.py", description="Google Colab Cowork — Universal MCP & CLI Backend")
     sub = p.add_subparsers(dest="command", required=True)
@@ -1582,6 +1712,99 @@ def build_parser() -> argparse.ArgumentParser:
     p_wh.add_argument("--title")
     p_wh.add_argument("--message")
     p_wh.add_argument("--json", action="store_true")
+
+    # --- v3.0 Cluster & Self-Hosted Hub subcommands ---
+    p_hdb = sub.add_parser("hub-deploy-bundle", help="生成自建公网服务器(200GB RAM CPU)的 Control Hub 一键部署文件")
+    p_hdb.add_argument("--output-dir", default="./hub-deploy")
+    p_hdb.add_argument("--public-host", default="your-server-ip")
+    p_hdb.add_argument("--port", type=int, default=8765)
+    p_hdb.add_argument("--data-dir", default="/data/colab-cowork-hub")
+    p_hdb.add_argument("--relay-max-ram-gb", type=float, default=64.0)
+    p_hdb.add_argument("--token", default=None)
+    p_hdb.add_argument("--tls-domain", default="")
+    p_hdb.add_argument("--json", action="store_true")
+
+    p_hs = sub.add_parser("hub-status", help="查询自建 Control Hub 运行状态、在线 GPU 节点与任务汇总")
+    p_hs.add_argument("--hub-url", default=None)
+    p_hs.add_argument("--hub-token", default=None)
+    p_hs.add_argument("--json", action="store_true")
+
+    p_lp = sub.add_parser("llm-plan", help="评估 LLM/LoRA(7B~700B+) 多卡显存、带宽与 DiLoCo/Pipeline 分层方案")
+    p_lp.add_argument("--params-b", type=float, required=True)
+    p_lp.add_argument("--method", choices=["qlora", "lora", "full"], default="qlora")
+    p_lp.add_argument("--quantization", default=None)
+    p_lp.add_argument("--workers-json", default="[]")
+    p_lp.add_argument("--num-layers", type=int, default=None)
+    p_lp.add_argument("--hidden-size", type=int, default=None)
+    p_lp.add_argument("--lora-rank", type=int, default=32)
+    p_lp.add_argument("--seq-len", type=int, default=2048)
+    p_lp.add_argument("--micro-batch-size", type=int, default=1)
+    p_lp.add_argument("--hub-ram-gb", type=float, default=200.0)
+    p_lp.add_argument("--json", action="store_true")
+
+    p_cu = sub.add_parser("cluster-up", help="跨多账号一键拉起弹性 Colab GPU 集群并接入自建 Hub")
+    p_cu.add_argument("--name", default="")
+    p_cu.add_argument("--roles-json", required=True)
+    p_cu.add_argument("--hub-url", default=None)
+    p_cu.add_argument("--hub-token", default=None)
+    p_cu.add_argument("--strategy", choices=["expiring_first", "highest_balance", "least_active"], default="expiring_first")
+    p_cu.add_argument("--max-cu-budget", type=float, default=0.0)
+    p_cu.add_argument("--allow-shared-account", action="store_true")
+    p_cu.add_argument("--dry-run", action="store_true")
+    p_cu.add_argument("--json", action="store_true")
+
+    p_cs = sub.add_parser("cluster-status", help="查看本地集群状态与 Hub 实时节点健康度")
+    p_cs.add_argument("cluster_id", nargs="?", default=None)
+    p_cs.add_argument("--hub-url", default=None)
+    p_cs.add_argument("--hub-token", default=None)
+    p_cs.add_argument("--json", action="store_true")
+
+    p_csc = sub.add_parser("cluster-scale", help="集群弹性扩缩容、掉卡自动补位(autoheal)或一键停机(down)")
+    p_csc.add_argument("cluster_id")
+    p_csc.add_argument("--action", choices=["autoheal", "scale", "down"], default="autoheal")
+    p_csc.add_argument("--role", default=None)
+    p_csc.add_argument("--target-count", type=int, default=None)
+    p_csc.add_argument("--hub-url", default=None)
+    p_csc.add_argument("--hub-token", default=None)
+    p_csc.add_argument("--dry-run", action="store_true")
+    p_csc.add_argument("--json", action="store_true")
+
+    p_dc = sub.add_parser("diloco-create", help="在自建 Hub 上创建 DiLoCo / LoRA 多卡合训任务")
+    p_dc.add_argument("--spec-json", required=True)
+    p_dc.add_argument("--hub-url", default=None)
+    p_dc.add_argument("--hub-token", default=None)
+    p_dc.add_argument("--json", action="store_true")
+
+    p_pc = sub.add_parser("pipeline-create", help="在自建 Hub 上创建 700B+ Pipeline 并行分层训练任务")
+    p_pc.add_argument("--spec-json", required=True)
+    p_pc.add_argument("--hub-url", default=None)
+    p_pc.add_argument("--hub-token", default=None)
+    p_pc.add_argument("--json", action="store_true")
+
+    p_swc = sub.add_parser("sweep-create", help="在自建 Hub 上创建大规模超参搜索(Grid/Random/TPE + ASHA早停)")
+    p_swc.add_argument("--spec-json", required=True)
+    p_swc.add_argument("--hub-url", default=None)
+    p_swc.add_argument("--hub-token", default=None)
+    p_swc.add_argument("--json", action="store_true")
+
+    p_sws = sub.add_parser("sweep-status", help="查看超参搜索进度、早停统计与 Top-K 排行榜")
+    p_sws.add_argument("sweep_id")
+    p_sws.add_argument("--top-k", type=int, default=10)
+    p_sws.add_argument("--hub-url", default=None)
+    p_sws.add_argument("--hub-token", default=None)
+    p_sws.add_argument("--json", action="store_true")
+
+    p_rlc = sub.add_parser("rl-create", help="在自建 Hub 上创建双模 RL Rollout/Learner 任务(LLM GRPO/PPO 或仿真 RL)")
+    p_rlc.add_argument("--spec-json", required=True)
+    p_rlc.add_argument("--hub-url", default=None)
+    p_rlc.add_argument("--hub-token", default=None)
+    p_rlc.add_argument("--json", action="store_true")
+
+    p_rls = sub.add_parser("rl-status", help="查看 RL 策略版本、Rollout 吞吐、奖励曲线与经验池状态")
+    p_rls.add_argument("run_id")
+    p_rls.add_argument("--hub-url", default=None)
+    p_rls.add_argument("--hub-token", default=None)
+    p_rls.add_argument("--json", action="store_true")
     return p
 
 
@@ -1646,6 +1869,30 @@ def main() -> int:
             return cmd_drive_auth_complete(cfg, args)
         if args.command == "webhook-test":
             return cmd_webhook_test(cfg, args)
+        if args.command == "hub-deploy-bundle":
+            return cmd_hub_deploy_bundle(cfg, args)
+        if args.command == "hub-status":
+            return cmd_hub_status(cfg, args)
+        if args.command == "llm-plan":
+            return cmd_llm_plan(cfg, args)
+        if args.command == "cluster-up":
+            return cmd_cluster_up(cfg, args)
+        if args.command == "cluster-status":
+            return cmd_cluster_status(cfg, args)
+        if args.command == "cluster-scale":
+            return cmd_cluster_scale(cfg, args)
+        if args.command == "diloco-create":
+            return cmd_diloco_create(cfg, args)
+        if args.command == "pipeline-create":
+            return cmd_pipeline_create(cfg, args)
+        if args.command == "sweep-create":
+            return cmd_sweep_create(cfg, args)
+        if args.command == "sweep-status":
+            return cmd_sweep_status(cfg, args)
+        if args.command == "rl-create":
+            return cmd_rl_create(cfg, args)
+        if args.command == "rl-status":
+            return cmd_rl_status(cfg, args)
         parser.error(f"unknown command: {args.command}")
         return 2
     except Exception as exc:

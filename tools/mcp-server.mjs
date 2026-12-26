@@ -11,8 +11,9 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EXTENDED_TOOLS, invokeExtendedTool } from './mcp-tools-extended.mjs'
+import { CLUSTER_TOOLS, invokeClusterTool } from './mcp-tools-cluster.mjs'
 
-const SERVER_INFO = { name: 'colab-cowork', version: '2.1.0' }
+const SERVER_INFO = { name: 'colab-cowork', version: '3.0.0' }
 const PROTOCOL_VERSION = '2024-11-05'
 const TOOLS_DIR = dirname(fileURLToPath(import.meta.url))
 const COWORK_PY = join(TOOLS_DIR, 'cowork.py')
@@ -224,7 +225,8 @@ export const TOOLS = [
       additionalProperties: false
     }
   },
-  ...EXTENDED_TOOLS
+  ...EXTENDED_TOOLS,
+  ...CLUSTER_TOOLS
 ]
 
 function runCowork(cliArgs, timeoutMs = 120_000) {
@@ -357,6 +359,8 @@ export async function invokeTool(name, rawArgs) {
   }
   const extRes = await invokeExtendedTool(name, args, runCowork)
   if (extRes !== null) return extRes
+  const clusterRes = await invokeClusterTool(name, args, runCowork)
+  if (clusterRes !== null) return clusterRes
   return { ok: false, text: JSON.stringify({ ok: false, error: `Unknown tool: ${name}` }) }
 }
 

@@ -1,4 +1,4 @@
-# Google Colab Cowork MCP (v2.1.0)
+# Google Colab Cowork MCP (v3.0.0)
 
 **面向所有 AI Agent 的通用、零依赖 MCP 服务器与 CLI 工具集** — 整合多账号 Google Colab **一键抢卡**、**异步长任务与跨账号断点续训接力**、**Colab 跨账号挂载不同 Google Drive**、**Google Drive API v3 模型库管理**，以及 **会员到期检测与 Drive 跨账号自动续约迁移**。
 
@@ -6,9 +6,9 @@
 
 ---
 
-## 核心能力（v2.1.0）
+## 核心能力（v3.0.0）
 
-1. **通用 MCP Stdio 服务器（`tools/mcp-server.mjs`，25 个工具）**：
+1. **通用 MCP Stdio 服务器（`tools/mcp-server.mjs`，37 个工具）**：
    - 兼容标准换行分隔 JSON-RPC 与 `Content-Length` 帧格式，Node.js >= 18 开箱即用。
 2. **一键抢卡（`cowork_gpu_snipe`）+ 临期 CU 优先调度**：
    - 多账号 × GPU/TPU 优先级矩阵（如 `["H100", "A100", "L4", "T4"]`）；
@@ -41,8 +41,8 @@
 google-colab-cowork/
 ├── package.json                           # 零依赖 Node 入口与测试脚本
 ├── tools/
-│   ├── mcp-server.mjs                     # 通用 MCP stdio 服务器入口（25 个工具）
-│   ├── mcp-tools-extended.mjs             # v2.1 扩展工具定义与分发（抢卡/续训/跨账号挂载等）
+│   ├── mcp-server.mjs                     # 通用 MCP stdio 服务器入口（37 个工具）
+│   ├── mcp-tools-extended.mjs             # v3.0 扩展工具定义与分发（抢卡/续训/跨账号挂载等）
 │   ├── cowork.py                          # 核心 CLI 入口与配置管理
 │   ├── orchestrator.py                    # 抢卡/异步任务/续训接力/跨账号挂载/缓存/孤儿清理/Webhook 引擎
 │   ├── drive_api.py                       # Google Drive v3 & Gmail OAuth2 客户端 + 共享快捷方式 + 续约迁移
@@ -77,7 +77,7 @@ google-colab-cowork/
 
 ---
 
-## MCP 工具清单（共 25 个）
+## MCP 工具清单（共 37 个）
 
 | 分类 | 工具名 | 功能说明 |
 | :--- | :--- | :--- |
@@ -101,6 +101,47 @@ google-colab-cowork/
 | **Drive 续约迁移** | `cowork_drive_renewal_check` | 综合 Gmail 账单邮件、账号配置与 Drive 配额检查会员过期时间并推荐迁移目标 |
 | | `cowork_drive_migrate` | 将临期/过期账号的 Drive 存储安全移动/复制到未过期账号（默认 `dry_run: true`） |
 | **通知告警** | `cowork_webhook_test` | 测试飞书/钉钉/企业微信/Telegram/通用 Webhook 连通性 |
+
+---
+
+---
+
+## v3.0 弹性多卡训练集群（自建公网 Hub + 多账号 Colab GPU）
+
+面向拥有**自建公网 CPU 服务器（如 200GB 内存、无 GPU）+ 多个 Google Colab 账号**的用户，v3.0 在 `tools/cluster_hub.py`、`tools/cluster_worker.py`、`tools/cluster_manager.py` 与 `tools/mcp-tools-cluster.mjs` 中提供完整集群引擎（新增 **12 个集群 MCP 工具**，总计 **37 个通用 MCP 工具**）：
+
+### 核心能力
+1. **自建公网 Control Hub（零强制依赖，一键部署）**：
+   - Python 标准库多线程 HTTP + SQLite WAL + 流式对象存储（支持 HTTP `Range` 续传与 SHA-256 校验），可选安装 `numpy` 自动加速张量聚合。
+   - `cowork_hub_deploy_bundle` 一键生成 `hub-start.sh`、`systemd` 服务、`Dockerfile.hub`、`docker-compose.hub.yml`、`Caddyfile`（自动 HTTPS）以及自建服务器 CPU 仿真 Worker 脚本。
+2. **多卡 LLM & LoRA 合训（支持 7B 一直到 700B+）**：
+   - `cowork_llm_plan`：精确评估显存、公网带宽、最少 GPU 张数，自动区分单卡可容纳的 **DiLoCo (`diloco_lora` / `diloco_full`)** 与超大模型的 **Pipeline 并行 (`pipeline_shard`)**。
+   - **DiLoCo + Nesterov 外优化器**：支持多卡本地跑 `H` 步后同步伪梯度、流式分片聚合、`int8_quant / fp16` 带宽压缩、异步过期衰减与容错。
+   - **700B+ Pipeline 并行（Swarm PP + QLoRA）**：按每张 Colab 卡实测 VRAM 异构分配 Transformer 层范围，利用自建服务器 200GB 内存构建有界 RAM 激活/梯度中继（长轮询直通 NAT），某 Stage 被抢占时补位卡自动接管对应层段与断点。
+3. **大规模超参数实验（Grid / Random / TPE + ASHA 早停）**：
+   - 零依赖纯 Python TPE（贝叶斯）采样 + ASHA 指数阶梯早停剪枝；Worker 实时解析 `__COWORK_METRIC__` 行并立即终止劣质 Trial 节省 CU；掉卡租约超时自动重派。
+4. **双模强化学习 Rollout & Learner（LLM RL + 仿真 RL）**：
+   - **LLM RL（GRPO / PPO / RLOO / Online DPO）**：支持多张 L4/T4 并发 Rollout + A100/H100 异步 Learner，Hub 内置数学/正则可验证打分、GRPO 组内优势归一化与 `max_policy_lag` 过时轨迹丢弃。
+   - **仿真 RL（Gymnasium / MuJoCo / Isaac）**：支持 on-policy 消费与 off-policy 随机经验回放；CPU 仿真可直接跑在 200GB 内存自建服务器上，GPU 留给 Learner。
+5. **弹性算力池与掉卡自动补位（Auto-Heal）**：
+   - `cowork_cluster_up` / `cowork_cluster_status` / `cowork_cluster_scale`（支持 `autoheal` 防抖动跨健康账号补位、`scale` 扩缩容、`down` 一键停机核账）。
+
+### v3.0 新增 MCP 工具一览（12 个）
+
+| 分类 | 工具名 | 用途 |
+| :--- | :--- | :--- |
+| **自建 Hub** | `cowork_hub_deploy_bundle` | 生成公网服务器 systemd / Docker / Caddyfile / 启动脚本部署包 |
+| | `cowork_hub_status` | 查看自建 Hub 在线节点、总显存、活跃任务与 RAM 激活中继状态 |
+| **集群编排** | `cowork_llm_plan` | 评估 7B~700B+ LLM/LoRA 显存、带宽及 DiLoCo / Pipeline 异构分层方案 |
+| | `cowork_cluster_up` | 跨多账号一键拉起异构角色 Colab 集群并出站接入自建 Hub |
+| | `cowork_cluster_status` | 核对本地集群清单与 Hub 实时节点心跳及掉卡补位需求 |
+| | `cowork_cluster_scale` | 执行掉卡自动补位 (`autoheal`)、扩缩容 (`scale`) 或一键清场停机 (`down`) |
+| **LLM & LoRA** | `cowork_diloco_create` | 创建 DiLoCo / LoRA 多卡稀疏同步合训任务（支持 INT8/FP16 压缩） |
+| | `cowork_pipeline_create` | 创建 700B+ Pipeline 并行分层训练任务与内存激活中继 |
+| **超参搜索** | `cowork_sweep_create` | 创建大规模超参搜索（Grid / Random / TPE + ASHA 早停） |
+| | `cowork_sweep_status` | 查看超参实验进度、剪枝统计与 Top-K 排行榜 |
+| **强化学习** | `cowork_rl_create` | 创建双模 RL 任务（`llm_rl` GRPO/PPO/DPO 或 `sim_rl` Gym/MuJoCo/Isaac） |
+| | `cowork_rl_status` | 查看 RL 策略版本、滚动奖励、Rollout 进度与经验池水位 |
 
 ---
 
